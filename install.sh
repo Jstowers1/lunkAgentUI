@@ -4,7 +4,7 @@ set -euo pipefail
 
 INSTALL_DIR="${LUNKAGENT_DIR:-$HOME/.local/share/lunkagent}"
 BIN_DIR="$HOME/.local/bin"
-REPO_URL="https://github.com/Jstowers1/lunkAgent.git"
+REPO_URL="https://github.com/Jstowers1/lunkAgentUI.git"
 
 echo "═══ LunkAgent Installer ═══"
 echo ""

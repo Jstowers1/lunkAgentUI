@@ -48,7 +48,7 @@ and injects a custom dark theme with vertical monitor support.
 One command:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Jstowers1/lunkAgent/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Jstowers1/lunkAgentUI/main/install.sh | bash
 ```
 
 This installs dependencies (gtk3, python-gobject, webkit2gtk-4.1), clones the
@@ -61,7 +61,7 @@ or run `lunkagent`.
 If you prefer:
 
 ```bash
-git clone https://github.com/Jstowers1/lunkAgent.git
+git clone https://github.com/Jstowers1/lunkAgentUI.git
 cd lunkAgent
 ./run.sh
 ```
@@ -161,7 +161,7 @@ pane reaches the narrow screen.
 sideload:
 
 ```bash
-gh release download latest -R Jstowers1/lunkAgent \
+gh release download latest -R Jstowers1/lunkAgentUI \
   -p LunkAgent-unsigned.ipa -O LunkAgent-unsigned.ipa --clobber
 ```
 

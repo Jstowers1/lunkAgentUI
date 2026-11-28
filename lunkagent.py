@@ -203,8 +203,8 @@ def play_sound(path: Path) -> None:
 
 #Version check uses the GitHub API with no SSH key needed
 
-GITHUB_HTTPS = "https://github.com/Jstowers1/lunkAgent.git"
-GITHUB_API = "https://api.github.com/repos/Jstowers1/lunkAgent/commits/main"
+GITHUB_HTTPS = "https://github.com/Jstowers1/lunkAgentUI.git"
+GITHUB_API = "https://api.github.com/repos/Jstowers1/lunkAgentUI/commits/main"
 
 
 def check_git_update() -> str | None:
