@@ -57,15 +57,53 @@ html.lunk-vertical body:not(:has(.sidebar.mobile-open)) .mobile-overlay {
 html.lunk-vertical .messages-inner { max-width: 100% !important; padding: 16px !important; }
 html.lunk-vertical .composer-wrap { padding: 8px 12px 12px !important; }
 
-/*Right panel also slides over*/
-html.lunk-vertical .rightpanel {
-  position: fixed !important;
-  right: 0; top: 0; bottom: 0;
-  width: 280px !important;
-  max-width: 80vw !important;
-  z-index: 200 !important;
-  transform: translateX(100%) !important;
-  transition: transform 0.25s ease !important;
-  box-shadow: -4px 0 24px rgba(0,0,0,0.4) !important;
+/*Workspace panel, the files and preview pane
+The WebUI JS opens the panel with .mobile-open at any width up to 900px
+Its CSS only lays that out at 640px and below, so 641 to 900px loses the pane
+Half view of a monitor lands in that band, so the files pane must dock there
+641 to 900px: dock the pane beside the chat, both visible at the same time
+640px and below: keep the WebUI drawer, it already works*/
+@media (min-width: 641px) and (max-width: 900px) {
+  .rightpanel {
+    display: flex !important;
+    position: relative !important;
+    right: auto !important;
+    top: auto !important;
+    bottom: auto !important;
+    width: min(320px, 40vw) !important;
+    min-width: 240px !important;
+    max-width: none !important;
+    flex-shrink: 0 !important;
+    transform: none !important;
+    box-shadow: none !important;
+    border-left: 1px solid #374151 !important;
+  }
+  /*Closed means gone, open means docked, no off canvas slide in this band*/
+  .rightpanel:not(.mobile-open) { display: none !important; }
+  .rightpanel.mobile-open { transform: none !important; }
+  .rightpanel .resize-handle { display: block !important; }
+  /*Hide the panel header title group so the pane keeps its buttons at 320px*/
+  .rightpanel .workspace-panel-title-group { display: flex !important; min-width: 0 !important; }
+  html.lunk-vertical .rightpanel {
+    position: relative !important;
+    transform: none !important;
+    box-shadow: none !important;
+  }
+  html.lunk-vertical .rightpanel:not(.mobile-open) { display: none !important; }
+  html.lunk-vertical .rightpanel.mobile-open { transform: none !important; }
 }
-html.lunk-vertical .rightpanel.mobile-open { transform: translateX(0) !important; }
+
+/*Phone width, the drawer the WebUI already supports*/
+@media (max-width: 640px) {
+  html.lunk-vertical .rightpanel {
+    position: fixed !important;
+    right: 0; top: 0; bottom: 0;
+    width: 280px !important;
+    max-width: 80vw !important;
+    z-index: 200 !important;
+    transform: translateX(100%) !important;
+    transition: transform 0.25s ease !important;
+    box-shadow: -4px 0 24px rgba(0,0,0,0.4) !important;
+  }
+  html.lunk-vertical .rightpanel.mobile-open { transform: translateX(0) !important; }
+}

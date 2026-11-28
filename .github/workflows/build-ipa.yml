@@ -1,0 +1,133 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          ls -d LunkAgent.xcodeproj
+
+      - name: Pick an available iPhone simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devs in sorted(data.get('devices', {}).items(), reverse=True):
+              if 'iOS' not in runtime:
+                  continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      print(d['udid'])
+                      sys.exit(0)
+          sys.exit(1)
+          ")
+          echo "sim_id=$SIM_ID" >> "$GITHUB_OUTPUT"
+          echo "Selected simulator $SIM_ID"
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          xcodebuild test \
+            -project ios/LunkAgent.xcodeproj \
+            -scheme LunkAgent \
+            -destination "id=${{ steps.sim.outputs.sim_id }}"
+
+      - name: Stamp version and build number
+        run: |
+          set -euo pipefail
+          BUILD=${{ github.run_number }}
+          PLIST=ios/LunkAgent/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.$BUILD" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST"
+
+      - name: Archive unsigned app
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project ios/LunkAgent.xcodeproj \
+            -scheme LunkAgent \
+            -destination "generic/platform=iOS" \
+            -configuration Release \
+            -archivePath build/LunkAgent.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R build/LunkAgent.xcarchive/Products/Applications/LunkAgent.app build/Payload/
+          (cd build && zip -qry LunkAgent-unsigned.ipa Payload -x "*.DS_Store")
+          ls -lh build/LunkAgent-unsigned.ipa
+
+      - name: Verify IPA contents and stamped build number
+        env:
+          BUILD: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          IPA=build/LunkAgent-unsigned.ipa
+          test -f "$IPA" || { echo "::error::IPA was not created"; exit 1; }
+          unzip -l "$IPA"
+          rm -rf build/ipa-check
+          mkdir -p build/ipa-check
+          unzip -q "$IPA" -d build/ipa-check
+          INFO=build/ipa-check/Payload/LunkAgent.app/Info.plist
+          BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$INFO")
+          BVER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$INFO")
+          SVER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INFO")
+          echo "bundle=$BID version=$SVER build=$BVER want=$BUILD"
+          test "$BID" = "dev.lunkman.lunkagent" || { echo "::error::wrong bundle id $BID"; exit 1; }
+          test "$BVER" = "$BUILD" || { echo "::error::CFBundleVersion $BVER is not run number $BUILD"; exit 1; }
+          test "$SVER" = "1.0.$BUILD" || { echo "::error::CFBundleShortVersionString $SVER is not 1.0.$BUILD"; exit 1; }
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lunkagent-unsigned-ipa
+          path: build/LunkAgent-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish release v1.0.${{ github.run_number }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: LunkAgent v1.0.${{ github.run_number }}
+          body: |
+            Automated unsigned IPA from `${{ github.sha }}`.
+
+            Bundle `dev.lunkman.lunkagent`, build `${{ github.run_number }}`.
+            Download `LunkAgent-unsigned.ipa` and sideload it with iloader or SideStore.
+          files: build/LunkAgent-unsigned.ipa
+          make_latest: "true"

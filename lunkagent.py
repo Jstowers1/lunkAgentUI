@@ -43,6 +43,7 @@ VERTICAL_CSS = REPO_DIR / "theme" / "vertical.css"
 INJECT_JS = REPO_DIR / "theme" / "inject.js"
 SOUND_COMPLETE = REPO_DIR / "sounds" / "complete.wav"
 SOUND_ATTENTION = REPO_DIR / "sounds" / "attention.wav"
+DEFAULT_VAULT = Path.home() / "Documents" / "Obsidian Vault"
 
 GTK_CSS = """
 * {
@@ -113,7 +114,40 @@ box.update-bar button.dismiss {
 }
 box.update-bar button.dismiss:hover { background: #1f2937; color: #e5e7eb; }
 box.update-bar .update-icon { color: #3b82f6; font-size: 16px; }
+
+/*Monitor window, the swarm, usage and vault panes*/
+notebook header { background: #1f2937; border-bottom: 1px solid #374151; }
+notebook tab {
+  background: transparent; color: #9ca3af; padding: 8px 16px;
+  border: none; border-bottom: 2px solid transparent; font-size: 13px;
+}
+notebook tab:checked { color: #fff; border-bottom-color: #3b82f6; }
+notebook tab:hover { color: #e5e7eb; }
+notebook stack { background: #111827; }
+scrolledwindow { background: #111827; }
+textview, textview text { background: #111827; color: #e5e7eb; }
+progressbar trough { background: #374151; border-radius: 4px; min-height: 6px; }
+progressbar progress { background: #3b82f6; border-radius: 4px; min-height: 6px; }
+separator { background: #374151; }
 """
+
+
+#Optional panes
+#Each module is standalone and may be missing, the app must still start
+try:
+    from lunkagent_swarm import SwarmPane
+except Exception:
+    SwarmPane = None
+
+try:
+    from lunkagent_usage import UsagePane
+except Exception:
+    UsagePane = None
+
+try:
+    from lunkagent_vault import VaultPane
+except Exception:
+    VaultPane = None
 
 
 #Config
@@ -211,6 +245,7 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
         self._vertical_css = ""
         self._url = None
         self._webview = None
+        self._monitor = None
 
     def start(self, theme_css: str, vertical_css: str):
         self._theme_css = theme_css
@@ -242,7 +277,17 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
             if self._webview:
                 self._webview.reload()
             return True
+        if ctrl and event.keyval == Gdk.keyval_from_name("m"):
+            self.open_monitor()
+            return True
         return False
+
+    def open_monitor(self):
+        """Open the monitor window, or raise it when it already exists"""
+        if self._monitor is None:
+            self._monitor = MonitorWindow(self, load_config())
+        self._monitor.show_all()
+        self._monitor.present()
 
     #Setup screen
 
@@ -497,14 +542,87 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
                  [sys.executable, str(REPO_DIR / "lunkagent.py")] + sys.argv[1:])
 
 
+#Monitor window
+
+class MonitorWindow(Gtk.Window):
+    """Standalone window with the subagent, usage and vault panes"""
+
+    def __init__(self, parent, config: dict):
+        super().__init__(title="LunkAgent Monitor")
+        self.set_transient_for(parent)
+        self.set_default_size(1280, 800)
+        self.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+        self._ticks = 0
+        self._swarm = None
+        self._usage = None
+
+        self._notebook = Gtk.Notebook()
+        self.add(self._notebook)
+
+        self._add_page("Subagents", SwarmPane, lambda cls: cls(), self._set_swarm)
+        self._add_page("Usage", UsagePane, lambda cls: cls(config), self._set_usage)
+
+        vault = Path(config.get("vault") or DEFAULT_VAULT)
+        self._add_page("Vault", VaultPane, lambda cls: cls(vault), None)
+
+        #Swarm tails refresh every 2 seconds, usage every 30, vault only on demand
+        GLib.timeout_add_seconds(2, self._on_tick)
+        self.connect("delete-event", self._on_close)
+
+    def _add_page(self, title, pane_class, factory, setter):
+        """Add one notebook page, or a message when its module is missing"""
+        if pane_class is None:
+            label = Gtk.Label(label="%s pane is not installed" % title)
+            label.get_style_context().add_class("subtitle")
+            self._notebook.append_page(label, Gtk.Label(label=title))
+            return
+        try:
+            pane = factory(pane_class)
+        except Exception as exc:
+            label = Gtk.Label(label="%s pane failed to start: %s" % (title, exc))
+            label.get_style_context().add_class("subtitle")
+            self._notebook.append_page(label, Gtk.Label(label=title))
+            return
+        self._notebook.append_page(pane, Gtk.Label(label=title))
+        if setter:
+            setter(pane)
+
+    def _set_swarm(self, pane):
+        self._swarm = pane
+
+    def _set_usage(self, pane):
+        self._usage = pane
+
+    def _on_tick(self):
+        """Refresh the visible pane, skip work while the window is hidden"""
+        if not self.get_visible():
+            return True
+        self._ticks += 1
+        page = self._notebook.get_nth_page(self._notebook.get_current_page())
+        try:
+            if page is self._swarm:
+                self._swarm.refresh()
+            elif page is self._usage and self._ticks % 15 == 0:
+                self._usage.refresh()
+        except Exception:
+            pass
+        return True
+
+    def _on_close(self, widget, event):
+        """Hide instead of destroy, the panes keep their state"""
+        self.hide()
+        return True
+
+
 #App
 
 class LunkAgentApp(Gtk.Application):
-    def __init__(self, theme_css, vertical_css, fullscreen):
+    def __init__(self, theme_css, vertical_css, fullscreen, monitor=False):
         super().__init__(application_id=APP_ID, register_session=True)
         self._theme_css = theme_css
         self._vertical_css = vertical_css
         self._fullscreen = fullscreen
+        self._monitor = monitor
         self._window = None
 
     def do_activate(self):
@@ -522,6 +640,8 @@ class LunkAgentApp(Gtk.Application):
                            vertical_css=self._vertical_css)
         if self._fullscreen:
             self._window.fullscreen()
+        if self._monitor:
+            self._window.open_monitor()
 
         #Startup check and push notification via ntfy SSE
         if (REPO_DIR / ".git").exists():
@@ -559,6 +679,7 @@ class LunkAgentApp(Gtk.Application):
 def main():
     no_theme = "--no-theme" in sys.argv
     fullscreen = "--fullscreen" in sys.argv
+    monitor = "--monitor" in sys.argv
     global _NO_SOUND
     _NO_SOUND = "--no-sound" in sys.argv
 
@@ -568,7 +689,7 @@ def main():
     sys.argv = [sys.argv[0]]
 
     app = LunkAgentApp(theme_css=theme_css, vertical_css=vertical_css,
-                       fullscreen=fullscreen)
+                       fullscreen=fullscreen, monitor=monitor)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     app.run(sys.argv)
 

@@ -12,6 +12,14 @@ and injects a custom dark theme with vertical monitor support.
 - **Theme injection.** Overrides the WebUI CSS custom properties at load time
   via `WebKit.UserStyleSheet`. The dark theme matches the LunkserverManager
   design language.
+- **Monitor window.** `Ctrl+M` opens a second window with three tabs. The
+  Subagents tab shows every live subagent side by side with its log tailing in
+  real time. The Usage tab shows measured token burn per provider. The Vault
+  tab shows an interactive graph of the Obsidian vault.
+- **Half view.** The workspace panel docks beside the chat between 641 and
+  900 pixels wide, so the files pane stays open in a half screen window.
+- **iPhone Duo app.** `ios/` holds a SwiftUI WebKit client. CI builds an
+  unsigned IPA on every push and attaches it to a release.
 - **Vertical monitor support.** Detects portrait orientation through
   JavaScript, not CSS media queries. Wayland does not report rotated displays
   as portrait to CSS. The layout adapts at runtime.
@@ -83,14 +91,81 @@ picker. Enter your Hermes WebUI address.
 |----------|--------|
 | `Ctrl+L` | Switch server |
 | `Ctrl+R` | Reload |
+| `Ctrl+M` | Open the monitor window |
 
 ### CLI Flags
 
 | Flag | Effect |
 |------|--------|
 | `--fullscreen` | Open in fullscreen |
+| `--monitor` | Open the monitor window at startup |
 | `--no-theme` | Disable the dark theme and use WebUI defaults |
 | `--no-sound` | Disable notification sounds |
+
+## Monitor Window
+
+`Ctrl+M` opens one window with three tabs. Each tab is a separate module. The
+app starts even when a module is missing.
+
+### Subagents
+
+Hermes writes one live transcript per subagent to
+`~/.hermes/cache/delegation/live/<delegation>/task-<n>.log`. The tab tails
+those files, so it needs no server and no new endpoint. Each column shows the
+status dot, the elapsed time, the goal, and the live log. The status dot is
+green when the child finished, red when it failed, and blue while it runs.
+
+### Usage
+
+The tab reads `~/.hermes/state.db` in read-only mode and groups rows by the
+host of `billing_base_url`. It shows Today, Last 7 days and Last 30 days per
+provider, then the top models by prompt tokens. DeepRelay also answers
+`GET /v1/billing/subscription`, so the tab shows the provider's own monthly
+and weekly meters and the reset time. ElectronHub blocks scripted clients, so
+its numbers come from the local measurement.
+
+Optional caps, in millions of prompt tokens:
+
+```json
+{
+  "usage": {
+    "electronhub": {"daily_in": 2.5, "weekly_in": 12.0, "monthly_in": 40.0},
+    "deeprelay": {"weekly_in": 0.6, "monthly_in": 2.5}
+  }
+}
+```
+
+### Vault
+
+The tab reads the Obsidian vault as plain markdown. It builds a link graph
+from `[[wikilinks]]` and draws it on a canvas with zoom, drag and search.
+Click a node to read the note on the right. Wikilinks inside a note navigate
+inside the pane. Set the path in the config file:
+
+```json
+{"vault": "/home/user/Documents/Obsidian Vault"}
+```
+
+The default is `~/Documents/Obsidian Vault`.
+
+## iPhone Duo
+
+`ios/` holds a SwiftUI app that wraps the same WebUI in a WKWebView. It keeps
+one web view for the app lifetime, so a fold or unfold never reloads the page.
+The toolbar button opens the WebUI workspace panel, which is how the files
+pane reaches the narrow screen.
+
+`.github/workflows/build-ipa.yml` builds an unsigned IPA on every push to
+`main` and on every `v*` tag. It runs the unit tests, stamps
+`1.0.<run_number>`, archives without signing, and publishes a release. To
+sideload:
+
+```bash
+gh release download latest -R Jstowers1/lunkAgent \
+  -p LunkAgent-unsigned.ipa -O LunkAgent-unsigned.ipa --clobber
+```
+
+Sign it with iloader or SideStore, then trust the certificate in Settings.
 
 ## Hyprland Configuration
 
@@ -124,16 +199,22 @@ gives it.
 
 ```
 lunkagent.py                    GTK3 + WebKit2 client: window, theme injection, sound, git update check, ntfy.sh SSE listener
+lunkagent_swarm.py              Monitor tab: live subagent columns tailed from the delegation cache
+lunkagent_usage.py              Monitor tab: measured token usage, caps and the DeepRelay quota
+lunkagent_vault.py              Monitor tab: vault graph and note reader
+vault/viewer.html               Offline canvas graph for the vault tab
 theme/lunkserver-dark.css       Dark theme via CSS variable overrides
-theme/vertical.css              Portrait and narrow layout, triggered by JS class
+theme/vertical.css              Portrait, narrow and half view layout, triggered by JS class
 theme/inject.js                 Force dark mode, scroll-pinning fix, notification bridge
 sounds/complete.wav             Chime on task completion
 sounds/attention.wav            Tone when attention is needed
+ios/                            SwiftUI WebKit client for the iPhone Duo
+.github/workflows/build-ipa.yml Builds the unsigned IPA and publishes a release
+.github/workflows/notify.yml    Pushes commit alerts to ntfy.sh
 install.sh                      One-liner curl and bash installer
 run.sh                          Manual launch wrapper
 dev.lunkman.LunkAgent.desktop   Freedesktop.org app menu entry
 hyprland.conf.example           Hyprland window rule examples
-.github/workflows/notify.yml    Pushes commit alerts to ntfy.sh
 ```
 
 The app wraps the real Hermes WebUI rather than reimplementing its frontend.
