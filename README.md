@@ -12,10 +12,10 @@ and injects a custom dark theme with vertical monitor support.
 - **Theme injection.** Overrides the WebUI CSS custom properties at load time
   via `WebKit.UserStyleSheet`. The dark theme matches the LunkserverManager
   design language.
-- **Monitor window.** `Ctrl+M` opens a second window with three tabs. The
-  Subagents tab shows every live subagent side by side with its log tailing in
-  real time. The Usage tab shows measured token burn per provider. The Vault
-  tab shows an interactive graph of the Obsidian vault.
+- **Monitor panes.** Two sidebar buttons open the Usage and Vault views. When
+  delegated subagents start, a small window pops up at the top right of the
+  chat and shows every child with its goal, elapsed time and latest message.
+  All three read the Hermes WebUI API, so they work from any machine.
 - **Half view.** The workspace panel docks beside the chat between 641 and
   900 pixels wide, so the files pane stays open in a half screen window.
 - **iPhone Duo app.** `ios/` holds a SwiftUI WebKit client. CI builds an
@@ -102,29 +102,35 @@ picker. Enter your Hermes WebUI address.
 | `--no-theme` | Disable the dark theme and use WebUI defaults |
 | `--no-sound` | Disable notification sounds |
 
-## Monitor Window
+## Panes
 
-`Ctrl+M` opens one window with three tabs. Each tab is a separate module. The
-app starts even when a module is missing.
+The app runs on a desktop. Hermes runs on a server. The panes ask the server
+over HTTP with `lunkagent_api.py`, so nothing depends on local files.
+
+Open the Usage and Vault panes with the two buttons at the bottom of the WebUI
+sidebar. `Ctrl+M` still opens the same window, and `--monitor` opens it at
+startup.
 
 ### Subagents
 
-Hermes writes one live transcript per subagent to
-`~/.hermes/cache/delegation/live/<delegation>/task-<n>.log`. The tab tails
-those files, so it needs no server and no new endpoint. Each column shows the
-status dot, the elapsed time, the goal, and the live log. The status dot is
-green when the child finished, red when it failed, and blue while it runs.
+Each delegated child is a real session on the server, tagged `subagent`. The
+pane lists them from `GET /api/sessions` and reads the goal from the first
+message and the latest activity from the last message. A child counts as
+running until its session has an `end_reason`.
+
+When new children start, the window shows itself at the top right of the main
+window on this tab. It appears once per batch and does not steal focus.
 
 ### Usage
 
-The tab reads `~/.hermes/state.db` in read-only mode and groups rows by the
-host of `billing_base_url`. It shows Today, Last 7 days and Last 30 days per
-provider, then the top models by prompt tokens. DeepRelay also answers
-`GET /v1/billing/subscription`, so the tab shows the provider's own monthly
-and weekly meters and the reset time. ElectronHub blocks scripted clients, so
-its numbers come from the local measurement.
+`GET /api/insights?days=30` returns daily token counts, model totals and cost.
+The pane sums the days into Today, Last 7 days and Last 30 days, splits the 30
+day window by provider, and ranks models by prompt tokens. Provider comes from
+the model name: a `:dev` suffix is ElectronHub, a `deeprelay/` prefix is
+DeepRelay.
 
-Optional caps, in millions of prompt tokens:
+Optional caps, in millions of prompt tokens, in
+`~/.config/lunkagent/config.json`:
 
 ```json
 {
@@ -135,18 +141,22 @@ Optional caps, in millions of prompt tokens:
 }
 ```
 
+ElectronHub and DeepRelay expose no scripted quota endpoint that the server
+can reach, so the caps are what you set and the numbers are what you spent.
+
 ### Vault
 
-The tab reads the Obsidian vault as plain markdown. It builds a link graph
-from `[[wikilinks]]` and draws it on a canvas with zoom, drag and search.
-Click a node to read the note on the right. Wikilinks inside a note navigate
-inside the pane. Set the path in the config file:
+The pane reads the vault as plain markdown and builds a link graph from
+`[[wikilinks]]`, drawn on a canvas with zoom, drag and search. Click a node to
+read the note, and wikilinks inside a note navigate in the pane.
+
+The folder is found by looking for `~/Documents/Obsidian Vault`, other common
+names, then any folder holding an `.obsidian` directory. A `vault` key in the
+config wins. The **Change folder** button sets it:
 
 ```json
 {"vault": "/home/user/Documents/Obsidian Vault"}
 ```
-
-The default is `~/Documents/Obsidian Vault`.
 
 ## iPhone Duo
 
@@ -199,9 +209,10 @@ gives it.
 
 ```
 lunkagent.py                    GTK3 + WebKit2 client: window, theme injection, sound, git update check, ntfy.sh SSE listener
-lunkagent_swarm.py              Monitor tab: live subagent columns tailed from the delegation cache
-lunkagent_usage.py              Monitor tab: measured token usage, caps and the DeepRelay quota
-lunkagent_vault.py              Monitor tab: vault graph and note reader
+lunkagent_api.py                Read-only client for the WebUI API, stdlib only
+lunkagent_swarm.py              Subagent pane: children, goals and latest activity from /api/sessions
+lunkagent_usage.py              Usage pane: daily, weekly and monthly totals from /api/insights
+lunkagent_vault.py              Vault pane: folder discovery, link graph and note reader
 vault/viewer.html               Offline canvas graph for the vault tab
 theme/lunkserver-dark.css       Dark theme via CSS variable overrides
 theme/vertical.css              Portrait, narrow and half view layout, triggered by JS class

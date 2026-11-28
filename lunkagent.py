@@ -43,7 +43,7 @@ VERTICAL_CSS = REPO_DIR / "theme" / "vertical.css"
 INJECT_JS = REPO_DIR / "theme" / "inject.js"
 SOUND_COMPLETE = REPO_DIR / "sounds" / "complete.wav"
 SOUND_ATTENTION = REPO_DIR / "sounds" / "attention.wav"
-DEFAULT_VAULT = Path.home() / "Documents" / "Obsidian Vault"
+
 
 GTK_CSS = """
 * {
@@ -134,10 +134,14 @@ separator { background: #374151; }
 
 #Optional panes
 #Each module is standalone and may be missing, the app must still start
+from lunkagent_api import Api
+
 try:
-    from lunkagent_swarm import SwarmPane
+    from lunkagent_swarm import SwarmPane, load_children, running_count
 except Exception:
     SwarmPane = None
+    load_children = None
+    running_count = None
 
 try:
     from lunkagent_usage import UsagePane
@@ -145,9 +149,13 @@ except Exception:
     UsagePane = None
 
 try:
-    from lunkagent_vault import VaultPane
+    from lunkagent_vault import VaultPane, find_vault
 except Exception:
     VaultPane = None
+    find_vault = None
+
+#Sidebar buttons post this, the native side opens the matching tab
+PANE_TABS = {"usage": 1, "vault": 2, "subagents": 0}
 
 
 #Config
@@ -237,6 +245,19 @@ def do_git_update() -> bool:
 
 #Window
 
+def _shrinkable(widget) -> Gtk.Widget:
+    """Let a wide pane scroll instead of forcing the window minimum width"""
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    scroll.add(widget)
+    return scroll
+
+
+def corner_xy(px: int, py: int, parent_w: int, win_w: int = 460) -> tuple:
+    """Top right corner of the parent window, with a margin"""
+    return px + parent_w - win_w - 16, py + 56
+
+
 class LunkAgentWindow(Gtk.ApplicationWindow):
 
     def __init__(self, *args, **kwargs):
@@ -246,6 +267,8 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
         self._url = None
         self._webview = None
         self._monitor = None
+        self._api = Api("")
+        self._seen_running = 0
 
     def start(self, theme_css: str, vertical_css: str):
         self._theme_css = theme_css
@@ -268,6 +291,23 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
             self.show_setup()
         self.present()
 
+        #Popup when delegated children start, works without opening the window first
+        GLib.timeout_add_seconds(5, self._poll_children)
+
+    def _poll_children(self):
+        """Show the subagent pane at the top right when new children run"""
+        if load_children is None or running_count is None or not self._api.base:
+            return True
+        try:
+            running = running_count(load_children(self._api))
+        except Exception:
+            return True
+        #Only pop up when the count grows, so a finished batch does not nag
+        if running and running > self._seen_running:
+            self.open_monitor(0, corner=True)
+        self._seen_running = running
+        return True
+
     def _on_keypress(self, widget, event):
         ctrl = (event.state & Gdk.ModifierType.CONTROL_MASK) != 0
         if ctrl and event.keyval == Gdk.keyval_from_name("l"):
@@ -282,12 +322,11 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
             return True
         return False
 
-    def open_monitor(self):
-        """Open the monitor window, or raise it when it already exists"""
+    def open_monitor(self, tab: int | None = None, corner: bool = False):
+        """Open the pane window, or raise it when it already exists"""
         if self._monitor is None:
-            self._monitor = MonitorWindow(self, load_config())
-        self._monitor.show_all()
-        self._monitor.present()
+            self._monitor = MonitorWindow(self, load_config(), self._api)
+        self._monitor.show_tab(0 if tab is None else tab, corner=corner)
 
     #Setup screen
 
@@ -369,6 +408,7 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
     def show_webview(self, url: str):
         self._clear_child()
         self._url = url
+        self._api = Api(url)
 
         self._webview = WebKit2.WebView()
         self._webview.get_settings().set_enable_developer_extras(True)
@@ -405,19 +445,39 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
         ucom.register_script_message_handler("lunkNotify")
         ucom.connect("script-message-received::lunkNotify", self._on_script_message)
 
+        #Sidebar buttons ask the native side to open a pane
+        ucom.register_script_message_handler("lunkPane")
+        ucom.connect("script-message-received::lunkPane", self._on_pane_message)
+
         self._webview.connect("decide-policy", self._on_decide_policy)
         self._webview.load_uri(url)
 
         self._set_content(self._webview)
 
+    def _payload(self, js_result) -> dict:
+        """Read a posted object as a dict, to_string gives [object Object]"""
+        val = js_result.get_js_value() if hasattr(js_result, "get_js_value") else js_result
+        text = ""
+        try:
+            text = val.to_json(0) or ""
+        except Exception:
+            pass
+        if not text.startswith("{"):
+            try:
+                text = val.to_string() or ""
+            except Exception:
+                text = ""
+        try:
+            return json.loads(text) if text.startswith("{") else {}
+        except Exception:
+            return {}
+
     def _on_script_message(self, ucom, js_result):
         """Called when injected JS posts to the lunkNotify handler, plays sound"""
         try:
-            val = js_result.get_js_value()
-            s = val.to_string()
-            data = json.loads(s) if s.startswith("{") else {}
-            title = data.get("title", "").lower()
-            body = data.get("body", "").lower()
+            data = self._payload(js_result)
+            title = str(data.get("title", "")).lower()
+            body = str(data.get("body", "")).lower()
             if "complete" in title or "response" in title:
                 play_sound(SOUND_COMPLETE)
             elif "attention" in title or "approval" in title or "clarif" in body:
@@ -426,6 +486,13 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
                 play_sound(SOUND_COMPLETE)
         except Exception:
             play_sound(SOUND_COMPLETE)
+
+    def _on_pane_message(self, ucom, js_result):
+        """A sidebar button was clicked, open that pane"""
+        data = self._payload(js_result)
+        tab = PANE_TABS.get(str(data.get("pane") or "").lower())
+        if tab is not None:
+            self.open_monitor(tab)
 
     def _on_decide_policy(self, webview, decision, decision_type):
         if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
@@ -545,31 +612,38 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
 #Monitor window
 
 class MonitorWindow(Gtk.Window):
-    """Standalone window with the subagent, usage and vault panes"""
+    """Panes for subagents, usage and the vault"""
 
-    def __init__(self, parent, config: dict):
-        super().__init__(title="LunkAgent Monitor")
+    def __init__(self, parent, config: dict, api):
+        super().__init__(title="LunkAgent")
         self.set_transient_for(parent)
-        self.set_default_size(1280, 800)
+        self.set_default_size(900, 620)
         self.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+        self._config = config
+        self._api = api
         self._ticks = 0
         self._swarm = None
         self._usage = None
+        self._vault = None
+        self._seen_running = 0
 
         self._notebook = Gtk.Notebook()
         self.add(self._notebook)
 
-        self._add_page("Subagents", SwarmPane, lambda cls: cls(), self._set_swarm)
-        self._add_page("Usage", UsagePane, lambda cls: cls(config), self._set_usage)
+        self._add_page("Subagents", SwarmPane, lambda cls: cls(api), "_swarm")
+        self._add_page("Usage", UsagePane, lambda cls: cls(api, config), "_usage")
 
-        vault = Path(config.get("vault") or DEFAULT_VAULT)
-        self._add_page("Vault", VaultPane, lambda cls: cls(vault), None)
+        vault_path = None
+        if find_vault is not None:
+            vault_path = find_vault(config.get("vault"))
+        self._add_page("Vault", VaultPane, lambda cls: cls(
+            vault_path or (Path.home() / "Documents" / "Obsidian Vault"),
+            on_change=self._save_vault), "_vault")
 
-        #Swarm tails refresh every 2 seconds, usage every 30, vault only on demand
-        GLib.timeout_add_seconds(2, self._on_tick)
+        GLib.timeout_add_seconds(5, self._on_tick)
         self.connect("delete-event", self._on_close)
 
-    def _add_page(self, title, pane_class, factory, setter):
+    def _add_page(self, title, pane_class, factory, attr):
         """Add one notebook page, or a message when its module is missing"""
         if pane_class is None:
             label = Gtk.Label(label="%s pane is not installed" % title)
@@ -583,18 +657,48 @@ class MonitorWindow(Gtk.Window):
             label.get_style_context().add_class("subtitle")
             self._notebook.append_page(label, Gtk.Label(label=title))
             return
-        self._notebook.append_page(pane, Gtk.Label(label=title))
-        if setter:
-            setter(pane)
+        self._notebook.append_page(_shrinkable(pane), Gtk.Label(label=title))
+        setattr(self, attr, pane)
 
-    def _set_swarm(self, pane):
-        self._swarm = pane
+    def _save_vault(self, path: str):
+        """Remember a vault folder chosen in the pane"""
+        cfg = load_config()
+        cfg["vault"] = path
+        save_config(cfg)
+        self._config["vault"] = path
 
-    def _set_usage(self, pane):
-        self._usage = pane
+    def show_tab(self, index: int, corner: bool = False):
+        """Show the window on one tab, optionally at the top right of parent"""
+        #Show first, a hidden notebook resets the page back to the first one
+        self.show_all()
+        if 0 <= index < self._notebook.get_n_pages():
+            self._notebook.set_current_page(index)
+        if corner:
+            self._place_corner()
+        else:
+            #Opened from a sidebar button, so it is a full view not a popup
+            self.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+            self.resize(980, 680)
+        self.present()
+
+    def _place_corner(self):
+        """Sit at the top right of the main window"""
+        parent = self.get_transient_for()
+        if parent is None:
+            return
+        try:
+            px, py = parent.get_position()
+            pw = parent.get_allocated_width()
+            #CENTER_ON_PARENT would override the move, so drop it first
+            self.set_position(Gtk.WindowPosition.NONE)
+            self.resize(460, 560)
+            x, y = corner_xy(px, py, pw, 460)
+            self.move(x, y)
+        except Exception:
+            pass
 
     def _on_tick(self):
-        """Refresh the visible pane, skip work while the window is hidden"""
+        """Refresh the visible pane"""
         if not self.get_visible():
             return True
         self._ticks += 1
@@ -602,7 +706,7 @@ class MonitorWindow(Gtk.Window):
         try:
             if page is self._swarm:
                 self._swarm.refresh()
-            elif page is self._usage and self._ticks % 15 == 0:
+            elif page is self._usage and self._ticks % 6 == 0:
                 self._usage.refresh()
         except Exception:
             pass

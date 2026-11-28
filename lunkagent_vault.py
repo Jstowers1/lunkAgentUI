@@ -396,14 +396,70 @@ def _viewer_html(graph: dict) -> str:
     return page.replace(GRAPH_MARKER, f"window.__GRAPH__ = {_payload(graph)};")
 
 
-#Vault pane
+#Vault discovery
+#The app runs on any of his machines, so the vault path is not fixed
+#A vault is any folder that holds notes and an .obsidian directory
+
+VAULT_HINTS = ("Obsidian Vault", "obsidian", "vault", "lunkman-vault", "notes")
+VAULT_ROOTS = (".", "Documents", "workspace", "repos", "src", "git")
+
+
+def _note_count(path: Path) -> int:
+    try:
+        return sum(1 for _ in path.glob("*.md"))
+    except OSError:
+        return 0
+
+
+def find_vault(configured: str | None = None) -> Path | None:
+    """Return the first folder that looks like his vault, or None."""
+    seen = set()
+
+    def check(candidate: Path) -> Path | None:
+        try:
+            key = str(candidate.resolve())
+        except OSError:
+            return None
+        if key in seen:
+            return None
+        seen.add(key)
+        if (candidate / ".obsidian").is_dir() or _note_count(candidate) >= 1:
+            return candidate
+        return None
+
+    if configured:
+        hit = check(Path(configured).expanduser())
+        if hit:
+            return hit
+
+    home = Path.home()
+    for name in VAULT_HINTS:
+        for root in VAULT_ROOTS:
+            base = (home / root) if root != "." else home
+            hit = check(base / name)
+            if hit:
+                return hit
+
+    #Last resort, one level down, any folder with an .obsidian marker
+    for root in VAULT_ROOTS:
+        base = (home / root) if root != "." else home
+        try:
+            children = sorted(p for p in base.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        for child in children:
+            if (child / ".obsidian").is_dir():
+                return child
+    return None
+
 
 class VaultPane(Gtk.Box):
     """Graph on the left, note on the right, header with search and rebuild"""
 
-    def __init__(self, vault_dir: Path):
+    def __init__(self, vault_dir: Path, on_change=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.vault_dir = Path(vault_dir)
+        self._on_change = on_change
         self._graph = {"nodes": [], "links": [], "unresolved": 0}
         self._paths = {}
         self._current = ""
@@ -434,6 +490,11 @@ class VaultPane(Gtk.Box):
         rebuild.get_style_context().add_class("switch")
         rebuild.connect("clicked", lambda button: self.refresh())
         header.pack_end(rebuild, False, False, 0)
+
+        folder = Gtk.Button(label="Change folder")
+        folder.get_style_context().add_class("switch")
+        folder.connect("clicked", lambda button: self._pick_folder())
+        header.pack_end(folder, False, False, 0)
         self.pack_start(header, False, False, 0)
 
         self._graph_view = WebKit2.WebView()
@@ -455,6 +516,14 @@ class VaultPane(Gtk.Box):
 
     def refresh(self):
         """Rescan the vault and push the new graph into the viewer"""
+        if not self.vault_dir.is_dir():
+            self._count.set_text("vault not found")
+            self._graph_view.load_html(
+                "<body style='background:#111827;color:#9ca3af;font:14px "
+                "monospace;padding:24px'>No vault at "
+                + html.escape(str(self.vault_dir))
+                + "<br><br>Use Change folder to pick it.</body>", "about:blank")
+            return
         self._graph = build_graph(self.vault_dir)
         self._paths = {path.stem: path for path in _iter_notes(self.vault_dir)}
         self._count.set_text(
@@ -466,6 +535,30 @@ class VaultPane(Gtk.Box):
         ids = {node["id"] for node in self._graph["nodes"]}
         if self._current not in ids:
             self.open_note(self._default_note())
+
+    def _pick_folder(self):
+        """Let him point at the vault, then remember it"""
+        dialog = Gtk.FileChooserDialog(
+            title="Select the vault folder",
+            transient_for=self.get_toplevel(),
+            action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL,
+                           "Use this folder", Gtk.ResponseType.OK)
+        try:
+            dialog.set_current_folder(str(self.vault_dir))
+        except Exception:
+            pass
+        response = dialog.run()
+        chosen = dialog.get_filename()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK or not chosen:
+            return
+        self.vault_dir = Path(chosen)
+        self._graph_ready = False
+        self._current = ""
+        if callable(self._on_change):
+            self._on_change(str(self.vault_dir))
+        self.refresh()
 
     def _default_note(self) -> str:
         nodes = self._graph["nodes"]

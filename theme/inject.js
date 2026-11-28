@@ -104,3 +104,48 @@
     });
   }
 })();
+
+//Pane buttons in the sidebar
+//The native side opens the window, the page only reports the click
+(function() {
+  var ICONS = {
+    usage: '<path d="M3 17V9m5 8V5m5 12v-6m5 6V7"/>',
+    vault: '<circle cx="6" cy="7" r="2.2"/><circle cx="18" cy="7" r="2.2"/>' +
+           '<circle cx="12" cy="17" r="2.2"/><path d="M7.6 8.4 10.6 15M16.4 8.4 13.4 15M8.2 7h7.6"/>'
+  };
+  var TITLES = { usage: 'Usage', vault: 'Vault' };
+
+  function addButton(nav, name) {
+    if (nav.querySelector('[data-lunk-pane="' + name + '"]')) return;
+    var b = document.createElement('button');
+    b.className = 'nav-tab';
+    b.type = 'button';
+    b.title = TITLES[name];
+    b.setAttribute('aria-label', TITLES[name]);
+    b.setAttribute('data-lunk-pane', name);
+    b.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" ' +
+      'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" ' +
+      'stroke-linejoin="round">' + ICONS[name] + '</svg>';
+    b.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      try {
+        window.webkit.messageHandlers.lunkPane.postMessage({ pane: name });
+      } catch (_) {}
+    });
+    nav.appendChild(b);
+  }
+
+  function addAll() {
+    var nav = document.querySelector('.sidebar-nav');
+    if (!nav) return;
+    addButton(nav, 'usage');
+    addButton(nav, 'vault');
+  }
+
+  addAll();
+  //The sidebar is re-rendered on some navigation, so watch for it
+  var obs = new MutationObserver(addAll);
+  obs.observe(document.body, { childList: true, subtree: true });
+  document.addEventListener('DOMContentLoaded', addAll);
+})();
