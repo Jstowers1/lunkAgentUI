@@ -210,6 +210,7 @@ gives it.
 ```
 lunkagent.py                    GTK3 + WebKit2 client: window, theme injection, sound, git update check, ntfy.sh SSE listener
 lunkagent_api.py                Read-only client for the WebUI API, stdlib only
+test_contract.py                Contract check for the API shapes the panes read
 lunkagent_swarm.py              Subagent pane: children, goals and latest activity from /api/sessions
 lunkagent_usage.py              Usage pane: daily, weekly and monthly totals from /api/insights
 lunkagent_vault.py              Vault pane: folder discovery, link graph and note reader
