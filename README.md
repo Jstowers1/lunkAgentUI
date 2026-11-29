@@ -162,8 +162,16 @@ config wins. The **Change folder** button sets it:
 
 `ios/` holds a SwiftUI app that wraps the same WebUI in a WKWebView. It keeps
 one web view for the app lifetime, so a fold or unfold never reloads the page.
-The toolbar button opens the WebUI workspace panel, which is how the files
-pane reaches the narrow screen.
+There is no navigation bar and no title, the app is full-bleed dark, and four
+floating capsule buttons sit at the top right: Files, Panes, Reload, Settings.
+The Files button opens and closes the WebUI workspace panel, because it reads
+the state back from the page instead of caching it. The Panes button opens a
+native Usage and Subagents sheet that calls the server API directly.
+
+The keyboard never resizes the web view. The app measures the overlap and
+writes `--keyboard-bottom-inset`, which is the variable the WebUI already pads
+its composer with, so the input stays above the keyboard and the page still
+scrolls.
 
 `.github/workflows/build-ipa.yml` builds an unsigned IPA on every push to
 `main` and on every `v*` tag. It runs the unit tests, stamps

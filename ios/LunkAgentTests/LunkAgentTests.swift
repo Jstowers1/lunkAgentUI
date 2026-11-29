@@ -11,18 +11,27 @@ final class LunkAgentTests: XCTestCase {
         XCTAssertTrue(js.contains("addEventListener('resize'"))
         XCTAssertTrue(js.contains("messageHandlers.lunkNotify"))
         XCTAssertTrue(js.contains("sendBrowserNotification"))
+        XCTAssertTrue(js.contains("--keyboard-bottom-inset"))
+        XCTAssertTrue(js.contains("focusin"))
     }
 
-    func testWorkspacePanelToggleSendsBothStates() {
-        let open = LunkAgentJS.workspacePanel(isOpen: true)
-        XCTAssertTrue(open.contains("hermes-webui-workspace-panel', 'open'"))
-        XCTAssertTrue(open.contains("workspacePanel = 'open'"))
-        XCTAssertTrue(open.contains(".workspace-panel-edge-toggle"))
+    func testTogglePanelUsesThePageToggle() {
+        // The page's own toggle keeps its stored mode in sync and lets the
+        // button close the panel as well as open it.
+        XCTAssertTrue(LunkAgentJS.togglePanel.contains("toggleWorkspacePanel()"))
+    }
 
-        let closed = LunkAgentJS.workspacePanel(isOpen: false)
-        XCTAssertTrue(closed.contains("hermes-webui-workspace-panel', 'closed'"))
-        XCTAssertTrue(closed.contains("workspacePanel = 'closed'"))
-        XCTAssertTrue(closed.contains(".workspace-panel-edge-toggle"))
+    func testPanelStateReadsTheRenderedButton() {
+        // State comes from the page, not a cached flag, so a swipe-close shows.
+        // The reader lives in bootstrap, which is injected on every page.
+        XCTAssertTrue(LunkAgentJS.bootstrap.contains("aria-pressed"))
+        XCTAssertTrue(LunkAgentJS.bootstrap.contains("lunkPanelState"))
+        XCTAssertTrue(LunkAgentJS.panelState.contains("lunkPanelState"))
+    }
+
+    func testKeyboardInsetPassesTheHeight() {
+        XCTAssertTrue(LunkAgentJS.keyboardInset(320).contains("lunkSetKeyboardInset(320)"))
+        XCTAssertTrue(LunkAgentJS.keyboardInset(0).contains("lunkSetKeyboardInset(0)"))
     }
 
     func testNormalizeURLAddsSchemeAndDropsTrailingSlash() {

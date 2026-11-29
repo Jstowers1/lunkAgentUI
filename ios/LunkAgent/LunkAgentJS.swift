@@ -16,6 +16,18 @@ enum LunkAgentJS {
       var el = document.documentElement;
       el.classList.add('dark');
 
+      // Paint past the app shell. Without this the page body can be lighter
+      // than the shell and shows a band under the notch or above the keyboard.
+      try {
+        if (!document.getElementById('lunk-ios-css')) {
+          var css = document.createElement('style');
+          css.id = 'lunk-ios-css';
+          css.textContent = 'html,body{background:#111827 !important;}' +
+                            'body{overscroll-behavior-y:none;}';
+          (document.head || el).appendChild(css);
+        }
+      } catch (e) {}
+
       // Portrait and narrow detection by real viewport size, not media queries.
       // The Duo switches cover -> inner display without a classic rotation, so
       // visualViewport is observed as well as window resize.
@@ -33,6 +45,40 @@ enum LunkAgentJS {
       if (window.visualViewport) {
         window.visualViewport.addEventListener('resize', updateVertical);
       }
+
+      // The WebUI pads the composer with --keyboard-bottom-inset on touch
+      // devices, but WKWebView never sets it. Native writes it from the
+      // keyboard frame instead of resizing the whole web view.
+      window.lunkSetKeyboardInset = function (px) {
+        try {
+          el.style.setProperty('--keyboard-bottom-inset', px + 'px');
+        } catch (e) {}
+      };
+
+      // Keep the focused field visible. WebKit does this for inputs it owns,
+      // not for a fixed composer, so nudge it after the keyboard settles.
+      document.addEventListener('focusin', function (e) {
+        var t = e.target;
+        if (!t || !t.scrollIntoView) { return; }
+        setTimeout(function () {
+          try { t.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (err) {}
+        }, 350);
+      });
+
+      // Panel state, read from the page so a panel closed by a swipe, by the
+      // page itself, or by the chat tap-out does not desync the native button.
+      // The live mode variable wins because the toggle button's aria-pressed
+      // attribute is not always rewritten.
+      window.lunkPanelState = function () {
+        try {
+          if (typeof _workspacePanelMode !== 'undefined') {
+            return _workspacePanelMode !== 'closed';
+          }
+          var b = document.getElementById('btnWorkspacePanelToggle');
+          if (b) { return b.getAttribute('aria-pressed') === 'true'; }
+        } catch (e) {}
+        return null;
+      };
 
       // Streaming scroll pin. A programmatic scrollTop write is misread as a
       // user scroll up during streaming, so force the pinned state while a
@@ -119,20 +165,31 @@ enum LunkAgentJS {
     })();
     """#
 
-    /// Opens or closes the WebUI workspace/files panel. Wired to the toolbar
-    /// button so the files pane is reachable on the Duo cover screen.
-    static func workspacePanel(isOpen: Bool) -> String {
-        let state = isOpen ? "open" : "closed"
-        return """
-        (function () {
-          try {
-            localStorage.setItem('hermes-webui-workspace-panel', '\(state)');
-            document.documentElement.dataset.workspacePanel = '\(state)';
-            var toggle = document.querySelector('.workspace-panel-edge-toggle');
-            if (toggle) { toggle.click(); }
-          } catch (e) {}
-        })();
-        """
+    /// Flips the WebUI workspace panel and returns the state it ended in.
+    /// Uses the page's own toggle, which flips when called with no argument,
+    /// so the button closes as well as opens and the page's mode stays in sync.
+    static let togglePanel: String = """
+    (function () {
+      try {
+        if (typeof toggleWorkspacePanel === 'function') { toggleWorkspacePanel(); }
+      } catch (e) {}
+      return window.lunkPanelState ? window.lunkPanelState() : null;
+    })();
+    """
+
+    /// Live panel state, read from the page instead of a cached flag.
+    static let panelState: String = """
+    (function () {
+      try { return window.lunkPanelState ? window.lunkPanelState() : null; }
+      catch (e) { return null; }
+    })();
+    """
+
+    /// Pads the composer above the keyboard. Height is in points.
+    static func keyboardInset(_ height: Double) -> String {
+        let px = max(0, height.rounded())
+        let scroll = px > 0 ? "if(typeof scrollToBottom==='function'){scrollToBottom();}" : ""
+        return "window.lunkSetKeyboardInset && window.lunkSetKeyboardInset(\(Int(px))); \(scroll)"
     }
 
     /// Accepts host:port or a full http(s) URL and returns a normalized URL.

@@ -4,62 +4,81 @@ import WebKit
 struct ContentView: View {
     @ObservedObject var model: WebModel
 
+    /// Same colour as the WebUI shell, so no light band shows behind the page.
+    private let background = Color(red: 17.0 / 255.0, green: 24.0 / 255.0, blue: 39.0 / 255.0)
+
     var body: some View {
-        NavigationStack {
-            Group {
-                if model.currentURL == nil {
-                    SetupView(model: model)
-                } else {
-                    GeometryReader { geometry in
-                        WebView(webView: model.webView)
-                            .onAppear { model.isNarrow = geometry.size.width < 700 }
-                            .onChange(of: geometry.size) { _, size in
-                                model.isNarrow = size.width < 700
-                            }
-                    }
-                }
+        ZStack(alignment: .top) {
+            background.ignoresSafeArea()
+
+            if model.currentURL == nil {
+                SetupView(model: model)
+            } else {
+                // The page pads itself for the keyboard, so SwiftUI must not
+                // shrink the web view as well.
+                WebView(webView: model.webView)
+                    .ignoresSafeArea(.keyboard, edges: .bottom)
             }
-            .navigationTitle("LunkAgent")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { toolbar }
-            .sheet(isPresented: $model.showSettings) {
-                SettingsView(model: model)
+
+            if model.currentURL != nil {
+                controls
             }
         }
         .tint(.blue)
+        .sheet(isPresented: $model.showSettings) {
+            SettingsView(model: model)
+        }
     }
 
-    @ToolbarContentBuilder
-    private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            Button {
+    /// Floating controls. The row stays inside the safe area, so the notch
+    /// cannot cover it in landscape and one layout serves both orientations.
+    private var controls: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            PillButton(systemImage: "sidebar.right",
+                       label: "Workspace files panel",
+                       active: model.panelOpen) {
                 model.togglePanel()
-            } label: {
-                if model.isNarrow {
-                    Image(systemName: "sidebar.right")
-                } else {
-                    Label("Files", systemImage: "sidebar.right")
-                }
             }
-            .disabled(model.currentURL == nil)
-            .accessibilityLabel("Workspace files panel")
-        }
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            Button {
+            PillButton(systemImage: "square.grid.2x2", label: "Panes") {
+                model.showPanes = true
+            }
+            PillButton(systemImage: "arrow.clockwise", label: "Reload") {
                 model.reload()
-            } label: {
-                Image(systemName: "arrow.clockwise")
             }
-            .disabled(model.currentURL == nil)
-            .accessibilityLabel("Reload")
-
-            Button {
+            PillButton(systemImage: "gearshape", label: "Settings") {
                 model.showSettings = true
-            } label: {
-                Image(systemName: "gearshape")
             }
-            .accessibilityLabel("Settings")
         }
+        .padding(.top, 6)
+        .padding(.trailing, 12)
+        .sheet(isPresented: $model.showPanes) {
+            PanesSheet(model: model)
+        }
+    }
+}
+
+/// A small capsule control that floats over the page.
+private struct PillButton: View {
+    let systemImage: String
+    let label: String
+    var active = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(active ? Color.accentColor : Color.primary)
+                .frame(width: 46, height: 34)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                }
+                .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
 
@@ -77,49 +96,76 @@ struct SetupView: View {
     @ObservedObject var model: WebModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("LunkAgent")
-                    .font(.largeTitle.bold())
-                Text("Connect to a Hermes WebUI server")
-                    .foregroundStyle(.secondary)
-            }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("LunkAgent")
+                        .font(.largeTitle.bold())
+                    Text("Connect to a Hermes WebUI server")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 20)
 
-            TextField("http://hostname:8787", text: $model.address)
-                .textFieldStyle(.roundedBorder)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onSubmit { model.connect() }
+                TextField("http://hostname:8787", text: $model.address)
+                    .textFieldStyle(.plain)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onSubmit { model.connect() }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-            Button("Connect") {
-                model.connect()
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(model.address.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button {
+                    model.connect()
+                } label: {
+                    Text("Connect")
+                        .font(.headline)
+                        .foregroundStyle(Color.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .background(Color.accentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(connectDisabled)
+                .opacity(connectDisabled ? 0.5 : 1)
+                .accessibilityLabel("Connect")
 
-            if !model.servers.isEmpty {
-                Text("Recent servers")
-                    .font(.headline)
-                    .padding(.top, 8)
+                if !model.servers.isEmpty {
+                    Text("Recent servers")
+                        .font(.headline)
+                        .padding(.top, 8)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(model.servers, id: \.self) { server in
-                            Button(server) {
-                                model.select(server)
-                            }
-                            .buttonStyle(.bordered)
+                    // One chip per saved server. Eight is the cap, so a plain
+                    // stack is enough here.
+                    ForEach(model.servers, id: \.self) { server in
+                        Button {
+                            model.select(server)
+                        } label: {
+                            Text(server)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(server)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-
-            Spacer(minLength: 0)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var connectDisabled: Bool {
+        model.address.trimmingCharacters(in: .whitespaces).isEmpty
     }
 }
 

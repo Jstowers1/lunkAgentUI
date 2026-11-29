@@ -11,13 +11,14 @@ final class WebModel: NSObject, ObservableObject {
     @Published private(set) var currentURL: URL? = nil
     @Published private(set) var servers: [String] = []
     @Published var address = ""
-    @Published var isNarrow = false
     @Published var showSettings = false
+    @Published var showPanes = false
     @Published private(set) var panelOpen = false
 
     let webView: WKWebView
 
     private var notificationsRequested = false
+    private var keyboardObservers: [NSObjectProtocol] = []
 
     private static let lastKey = "lunkagent.last"
     private static let serversKey = "lunkagent.servers"
@@ -55,6 +56,8 @@ final class WebModel: NSObject, ObservableObject {
         refresh.tintColor = .lightGray
         refresh.addTarget(self, action: #selector(pullToRefresh), for: .valueChanged)
         webView.scrollView.refreshControl = refresh
+
+        watchKeyboard()
 
         if let url = currentURL {
             webView.load(URLRequest(url: url))
@@ -96,10 +99,57 @@ final class WebModel: NSObject, ObservableObject {
         reload()
     }
 
+    /// Opens the panel when closed, closes it when open. The page is the
+    /// source of truth, so a panel closed by a swipe does not desync the button.
     func togglePanel() {
-        panelOpen.toggle()
-        webView.evaluateJavaScript(LunkAgentJS.workspacePanel(isOpen: panelOpen), completionHandler: nil)
+        webView.evaluateJavaScript(LunkAgentJS.togglePanel) { [weak self] result, _ in
+            guard let self else { return }
+            if let open = result as? Bool {
+                self.panelOpen = open
+            } else {
+                self.panelOpen.toggle()
+            }
+        }
     }
+
+    /// Re-reads the panel state, for when the page changes it on its own.
+    func syncPanel() {
+        webView.evaluateJavaScript(LunkAgentJS.panelState) { [weak self] result, _ in
+            guard let self, let open = result as? Bool else { return }
+            self.panelOpen = open
+        }
+    }
+
+    //MARK: Keyboard
+
+    /// WKWebView does not move its content for the keyboard, so the composer
+    /// ends up underneath it. Report the overlap and let the page pad itself.
+    private func watchKeyboard() {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            UIResponder.keyboardWillChangeFrameNotification,
+            UIResponder.keyboardWillHideNotification,
+        ]
+        keyboardObservers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                self?.applyKeyboardInset(note)
+            }
+        }
+    }
+
+    private func applyKeyboardInset(_ note: Notification) {
+        guard let window = webView.window else { return }
+        var inset: CGFloat = 0
+        if note.name != UIResponder.keyboardWillHideNotification,
+           let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue {
+            let converted = window.convert(frame, from: nil)
+            let overlap = max(0, window.bounds.maxY - converted.minY)
+            inset = max(0, overlap - window.safeAreaInsets.bottom)
+        }
+        webView.evaluateJavaScript(LunkAgentJS.keyboardInset(Double(inset)), completionHandler: nil)
+    }
+
+    //MARK: Notifications
 
     private func requestNotificationsOnce() {
         guard !notificationsRequested else { return }
@@ -112,6 +162,7 @@ final class WebModel: NSObject, ObservableObject {
         content.title = title.lowercased() == "attention" ? "LunkAgent needs attention" : title
         content.body = body
         content.sound = .default
+        content.categoryIdentifier = NotificationRouter.category
         let request = UNNotificationRequest(identifier: UUID().uuidString,
                                             content: content,
                                             trigger: nil)
@@ -148,6 +199,7 @@ extension WebModel: WKNavigationDelegate {
         if let url = webView.url {
             currentURL = url
         }
+        syncPanel()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
