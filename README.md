@@ -91,14 +91,12 @@ picker. Enter your Hermes WebUI address.
 |----------|--------|
 | `Ctrl+L` | Switch server |
 | `Ctrl+R` | Reload |
-| `Ctrl+M` | Open the monitor window |
 
 ### CLI Flags
 
 | Flag | Effect |
 |------|--------|
 | `--fullscreen` | Open in fullscreen |
-| `--monitor` | Open the monitor window at startup |
 | `--no-theme` | Disable the dark theme and use WebUI defaults |
 | `--no-sound` | Disable notification sounds |
 
@@ -108,8 +106,8 @@ The app runs on a desktop. Hermes runs on a server. The panes ask the server
 over HTTP with `lunkagent_api.py`, so nothing depends on local files.
 
 Open the Usage and Vault panes with the two buttons at the bottom of the WebUI
-sidebar. `Ctrl+M` still opens the same window, and `--monitor` opens it at
-startup.
+sidebar. The pane replaces the chat inside the window and a Back button returns
+to it. Clicking the same button again also closes it.
 
 ### Subagents
 
