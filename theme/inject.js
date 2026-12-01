@@ -149,3 +149,126 @@
   obs.observe(document.body, { childList: true, subtree: true });
   document.addEventListener('DOMContentLoaded', addAll);
 })();
+
+//Smart mode bridge
+//Adds a SMART toggle chip beside the model chip and a red STOP chip
+//Wraps the page global send() while smart mode is on
+(function() {
+  'use strict';
+  if (window._lunkSmartInit) return;
+  window._lunkSmartInit = true;
+
+  var LS_KEY = 'lunk-smart';
+  var RUNNING = ['orchestrator', 'worker', 'validator'];
+
+  function smartOn() {
+    try { return localStorage.getItem(LS_KEY) === '1'; } catch (_) { return false; }
+  }
+
+  function setSmart(on) {
+    try { localStorage.setItem(LS_KEY, on ? '1' : '0'); } catch (_) {}
+  }
+
+  //Post one message to the native handler. False when the handler is absent.
+  function orch(msg) {
+    try {
+      window.webkit.messageHandlers.lunkOrch.postMessage(msg);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function makeChip(id, label) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.id = id;
+    //Reuse the model chip class so the look matches with no new CSS
+    b.className = 'composer-model-chip';
+    b.textContent = label;
+    return b;
+  }
+
+  var smartChip = null;
+  var stopChip = null;
+
+  function renderSmart() {
+    if (!smartChip) return;
+    var on = smartOn();
+    smartChip.classList.toggle('active', on);
+    smartChip.title = on ? 'Smart mode on' : 'Smart mode off';
+    smartChip.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+
+  function addChips() {
+    if (document.getElementById('lunkSmartChip')) return;
+    var model = document.getElementById('composerModelChip');
+    if (!model || !model.parentNode || !model.parentNode.parentNode) return;
+    var hold = model.parentNode;
+    var row = hold.parentNode;
+
+    smartChip = makeChip('lunkSmartChip', 'SMART');
+    smartChip.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      var on = !smartOn();
+      setSmart(on);
+      renderSmart();
+      orch({ action: 'set_mode', mode: on ? 'smart' : 'direct' });
+    });
+
+    stopChip = makeChip('lunkStopChip', 'STOP');
+    stopChip.style.color = '#ef4444';
+    stopChip.style.fontWeight = '700';
+    stopChip.style.display = 'none';
+    stopChip.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      orch({ action: 'stop' });
+    });
+
+    row.insertBefore(smartChip, hold);
+    row.insertBefore(stopChip, hold);
+    renderSmart();
+  }
+
+  //Wrap send and keep any earlier wrap in the chain
+  function wrapSend() {
+    if (typeof send !== 'function' || window._lunkSmartSendPatched) return;
+    window._lunkSmartSendPatched = true;
+    var prev = send;
+    send = function() {
+      var box = document.getElementById('msg');
+      var text = box ? String(box.value || '').trim() : '';
+      if (smartOn() && text) {
+        if (!orch({ action: 'send', prompt: text, mode: 'smart' })) {
+          //No native handler, so run the page path and keep the prompt
+          return prev.apply(this, arguments);
+        }
+        box.value = '';
+        if (typeof autoResize === 'function') autoResize();
+        return;
+      }
+      return prev.apply(this, arguments);
+    };
+  }
+
+  //Native side sends phase updates with window.postMessage
+  window.addEventListener('message', function(ev) {
+    var d = ev.data;
+    if (!d || d.lunk !== 'phase' || !stopChip) return;
+    stopChip.style.display = RUNNING.indexOf(d.phase) !== -1 ? '' : 'none';
+  });
+
+  addChips();
+  wrapSend();
+  //The page defines send() and the composer late, so retry on a delay
+  setTimeout(function() { addChips(); wrapSend(); }, 2000);
+  setTimeout(wrapSend, 5000);
+  document.addEventListener('DOMContentLoaded', function() { addChips(); wrapSend(); });
+
+  //The composer is re-rendered on session change, so watch for it
+  if (document.body) {
+    new MutationObserver(function() {
+      if (!document.getElementById('lunkSmartChip')) addChips();
+    }).observe(document.body, { childList: true, subtree: true });
+  }
+})();

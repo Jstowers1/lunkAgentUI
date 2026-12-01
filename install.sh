@@ -49,6 +49,17 @@ mkdir -p "$APP_DIR"
 cp "$INSTALL_DIR/dev.lunkman.LunkAgent.desktop" "$APP_DIR/dev.lunkman.LunkAgent.desktop"
 update-desktop-database "$APP_DIR" 2>/dev/null || true
 
+#Orchestrator user service
+#Rewrite the repo path so the unit runs from the install dir
+UNIT_DIR="$HOME/.config/systemd/user"
+mkdir -p "$UNIT_DIR"
+sed "s|/home/lunkman/Documents/lunkAgent|$INSTALL_DIR|g" \
+    "$INSTALL_DIR/lunkagent-orchestrator.service" > "$UNIT_DIR/lunkagent-orchestrator.service"
+systemctl --user daemon-reload
+systemctl --user enable lunkagent-orchestrator.service
+systemctl --user restart lunkagent-orchestrator.service
+
 echo ""
 echo "═══ Done! ═══"
 echo "Launch from your app menu, or run: lunkagent"
+echo "Orchestrator: http://100.116.126.23:8788"

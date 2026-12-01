@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""LunkAgent orchestrator: plan, fan out workers, validate.
+
+Standard library only, one file, sqlite event log with an append-only table.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
+
+PORT = int(os.environ.get("ORCH_PORT", "8788"))
+BIND = os.environ.get("ORCH_BIND", "0.0.0.0")
+DB_PATH = Path(os.environ.get("ORCH_DB",
+                              "~/.local/share/lunkagent/orchestrator.db")).expanduser()
+PLAN_CMD = os.environ.get("ORCH_PLAN_CMD", "agy")
+PLAN_ARGS = shlex.split(
+    os.environ.get("ORCH_PLAN_ARGS", "--mode plan --dangerously-skip-permissions"))
+WORK_CMD = os.environ.get("ORCH_WORK_CMD", "agy")
+WORK_ARGS = shlex.split(
+    os.environ.get("ORCH_WORK_ARGS", "--dangerously-skip-permissions"))
+MAX_AGENTS = int(os.environ.get("ORCH_MAX_AGENTS", "4"))
+PLAN_TIMEOUT = float(os.environ.get("ORCH_PLAN_TIMEOUT", "600"))
+WORK_TIMEOUT = float(os.environ.get("ORCH_WORK_TIMEOUT", "1800"))
+VAULT = os.environ.get("ORCH_VAULT", "")
+NTFY = os.environ.get("NTFY_TOPIC", "")
+
+SHUTDOWN = threading.Event()
+ORCH = None
+
+def split_cmd(cmd):
+    """Split a shell command string into an argv list."""
+    return shlex.split(cmd) or [cmd]
+
+PLAN_TEMPLATE = """You are the planner. Do not read, edit, create, or delete any file.
+Reply with one JSON object and no other text:
+{"summary": str, "tasks": [{"title": str, "brief": str}], "verify": [str]}
+Use a separate task for each part that changes a separate file.
+Write every brief with paths relative to the repository root. Each worker
+starts in its own copy of the repository.
+Add a verify command for each task.
+
+Task:
+%s"""
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args],
+                          capture_output=True, text=True)
+
+def git_bytes(repo, *args):
+    """Git with raw bytes out, so a binary file cannot break the decode."""
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+
+def add_excludes(repo):
+    """Keep agent litter out of commits, in this clone only."""
+    info = Path(git(repo, "rev-parse", "--git-common-dir").stdout.strip())
+    info = (repo / info).resolve() / "info" if not info.is_absolute() else info / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    path = info / "exclude"
+    have = path.read_text() if path.is_file() else ""
+    add = [p for p in ("__pycache__/", "*.pyc", ".worktrees/") if p not in have.split()]
+    if add:
+        path.write_text(have.rstrip("\n") + "\n" + "\n".join(add) + "\n")
+
+def is_git(cwd):
+    try:
+        return git(cwd, "rev-parse", "--git-dir").returncode == 0
+    except OSError:
+        return False
+
+def extract_json(text):
+    """Return the first balanced {...} block, or None."""
+    start = text.find("{")
+    while start >= 0:
+        depth, in_str, esc = 0, False, False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
+        start = text.find("{", start + 1)
+    return None
+
+def clean_plan(raw, prompt):
+    """Parse planner text into the contract plan. Fall back on any fault."""
+    base = {"summary": prompt[:160],
+            "tasks": [{"title": prompt[:60], "brief": prompt}], "verify": []}
+    block = extract_json(raw)
+    try:
+        data = json.loads(block) if block else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return base
+    tasks = []
+    for t in data.get("tasks") or []:
+        if isinstance(t, dict) and t.get("brief"):
+            brief = str(t["brief"])
+            tasks.append({"title": str(t.get("title") or brief[:60]),
+                          "brief": brief})
+    if not tasks:
+        tasks = base["tasks"]
+    verify = [str(v) for v in (data.get("verify") or [])]
+    return {"summary": str(data.get("summary") or ""),
+            "tasks": tasks, "verify": verify}
+
+def vault_note(cwd):
+    """Read the project note from the vault. Empty when no vault is set."""
+    if not VAULT:
+        return ""
+    vault = Path(VAULT).expanduser()
+    name = Path(cwd).resolve().name
+    for path in (vault / "Projects" / f"{name}.md", vault / f"{name}.md"):
+        if path.is_file():
+            return path.read_text(errors="replace")[:4000]
+    return ""
+
+def notify(text):
+    if not NTFY:
+        return
+    try:
+        req = Request(f"https://ntfy.sh/{NTFY}", data=text.encode(), method="POST")
+        urlopen(req, timeout=5).read()
+    except OSError:
+        pass
+
+class Log:
+    """Append-only event log. The id is the cursor and never goes back."""
+
+    KEYS = ("event_id", "job_id", "phase", "kind", "agent", "text", "ts")
+
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS events ("
+            "event_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "job_id TEXT, phase TEXT, kind TEXT, agent INTEGER,"
+            "text TEXT, ts REAL)")
+        self.db.commit()
+
+    def add(self, ev):
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO events(job_id,phase,kind,agent,text,ts)"
+                " VALUES(?,?,?,?,?,?)",
+                (ev["job_id"], ev["phase"], ev["kind"], ev["agent"],
+                 ev["text"], ev["ts"]))
+            self.db.commit()
+            return cur.lastrowid
+
+    def after(self, cursor, limit=500):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT event_id,job_id,phase,kind,agent,text,ts FROM events"
+                " WHERE event_id>? ORDER BY event_id LIMIT ?",
+                (cursor, limit)).fetchall()
+        return [dict(zip(self.KEYS, row)) for row in rows]
+
+    def last(self):
+        with self.lock:
+            return self.db.execute(
+                "SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0]
+
+class Orch:
+    """In-memory state plus the event log. One job at a time."""
+
+    def __init__(self, log):
+        self.log = log
+        self.lock = threading.RLock()
+        self.phase = "idle"
+        self.job = None
+        self.plan = None
+        self.agents = []
+        self.job_seq = 0
+        self.procs = {}
+        self.stop_flag = False
+
+    def emit(self, kind, text, agent=-1):
+        with self.lock:
+            ev = {"job_id": self.job["id"] if self.job else "",
+                  "phase": self.phase, "kind": kind, "agent": agent,
+                  "text": str(text), "ts": time.time()}
+            ev["event_id"] = self.log.add(ev)
+            return ev
+
+    def set_phase(self, phase):
+        with self.lock:
+            self.phase = phase
+        self.emit("phase", phase)
+
+    def stopped(self):
+        with self.lock:
+            return self.stop_flag
+
+    def state(self):
+        with self.lock:
+            return {"phase": self.phase, "job": self.job,
+                    "plan": self.plan,
+                    "agents": [dict(a) for a in self.agents],
+                    "last_event_id": self.log.last()}
+
+    def send(self, body):
+        prompt = str(body.get("prompt") or "").strip()
+        cwd = str(body.get("cwd") or "")
+        if not prompt:
+            return {"ok": False, "reason": "empty prompt"}
+        if not is_git(cwd):
+            return {"ok": False, "reason": "not a git repository"}
+        with self.lock:
+            if self.job and self.job["running"]:
+                return {"ok": False, "reason": "busy"}
+            self.job_seq += 1
+            job = {"id": f"j{self.job_seq}", "prompt": prompt,
+                   "mode": str(body.get("mode") or "smart"),
+                   "cwd": cwd, "running": True}
+            self.job = job
+            self.plan = None
+            self.agents = []
+            self.stop_flag = False
+        threading.Thread(target=run_job, args=(self, job), daemon=True).start()
+        return {"ok": True, "job_id": job["id"]}
+
+    def kill_all(self):
+        with self.lock:
+            procs = list(self.procs.values())
+        for proc in procs:
+            kill_proc(proc)
+
+    def stop(self):
+        with self.lock:
+            self.stop_flag = True
+            running = bool(self.job and self.job["running"])
+        self.kill_all()
+        if running:
+            with self.lock:
+                self.phase = "failed"
+                self.job["running"] = False
+            self.emit("error", "stopped by request")
+            self.emit("phase", "failed")
+        return {"ok": True}
+
+
+def kill_proc(proc):
+    """Kill a process and its children."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+def run_stream(orch, argv, cwd, kind, agent, timeout):
+    """Run a command and emit one event per output line. Returns (text, rc)."""
+    try:
+        proc = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                start_new_session=True)
+    except OSError as exc:
+        orch.emit("error", f"spawn failed: {exc}", agent)
+        return "", 127
+    with orch.lock:
+        orch.procs[agent] = proc
+    timer = threading.Timer(timeout, kill_proc, args=(proc,))
+    timer.start()
+    lines = []
+    try:
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            line = line.rstrip("\n")
+            lines.append(line)
+            if line.strip():
+                orch.emit(kind, line, agent)
+    finally:
+        timer.cancel()
+        proc.wait()
+        with orch.lock:
+            orch.procs.pop(agent, None)
+    return "\n".join(lines), proc.returncode
+
+def prepare_worktree(repo, path, branch):
+    """Drop an old worktree and branch, then add a clean one."""
+    git(repo, "worktree", "remove", "--force", str(path))
+    shutil.rmtree(path, ignore_errors=True)
+    git(repo, "branch", "-D", branch)
+    git(repo, "worktree", "prune")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    r = git(repo, "worktree", "add", "-b", branch, str(path))
+    return r.returncode == 0
+
+
+IDENT = ["-c", "user.name=lunkagent", "-c", "user.email=lunkagent@localhost"]
+
+def commit_worktree(path, title):
+    if not git(path, "status", "--porcelain").stdout.strip():
+        return True
+    git(path, "add", "-A")
+    r = git(path, *IDENT, "commit", "-m", f"lunkagent: {title}")
+    return r.returncode == 0
+
+def clear_duplicate_untracked(repo, branch):
+    """Drop untracked copies the branch adds with the same content.
+
+    An agent can write the same file into the repo root as well as into its
+    worktree. Git refuses to merge over an untracked file. An identical copy
+    is safe to drop. A different copy is a real conflict, so keep it.
+    """
+    tracked = set(git(repo, "ls-tree", "-r", "--name-only", branch).stdout.split())
+    others = git(repo, "ls-files", "--others", "--exclude-standard").stdout.split()
+    kept = []
+    for name in others:
+        if name not in tracked:
+            continue
+        shown = git_bytes(repo, "show", f"{branch}:{name}")
+        path = repo / name
+        if (shown.returncode == 0 and path.is_file()
+                and path.read_bytes().rstrip(b"\n") == shown.stdout.rstrip(b"\n")):
+            path.unlink()
+        else:
+            kept.append(name)
+    return kept
+
+
+def merge_branch(repo, branch):
+    """Merge one branch. Returns ok and a short reason."""
+    kept = clear_duplicate_untracked(repo, branch)
+    if kept:
+        return False, "untracked files differ: " + ", ".join(kept[:3])
+    r = git(repo, *IDENT, "merge", "--no-ff", "-m",
+            f"lunkagent: merge {branch}", branch)
+    if r.returncode != 0:
+        git(repo, "merge", "--abort")
+        lines = (r.stderr or r.stdout).strip().splitlines()
+        return False, lines[-1] if lines else "merge failed"
+    return True, "merged"
+
+def run_job(orch, job):
+    repo = Path(job["cwd"]).resolve()
+    try:
+        #Orchestrator phase: read the note, ask the planner
+        orch.set_phase("orchestrator")
+        prompt = job["prompt"]
+        note = vault_note(repo)
+        if note:
+            prompt = f"Project note:\n{note}\n\n{prompt}"
+        add_excludes(repo)
+        out, rc = run_stream(orch, split_cmd(PLAN_CMD) + PLAN_ARGS
+                             + ["-p", PLAN_TEMPLATE % prompt],
+                             repo, "planner", -1, PLAN_TIMEOUT)
+        plan = clean_plan(out if rc == 0 else "", job["prompt"])
+        with orch.lock:
+            orch.plan = plan
+        orch.emit("info", f"plan: {len(plan['tasks'])} tasks")
+        if orch.stopped():
+            return
+
+        #Worker phase: one worktree and one branch per task
+        orch.set_phase("worker")
+        tasks = plan["tasks"][:MAX_AGENTS]
+        model = Path(split_cmd(WORK_CMD)[0]).name
+        agents = []
+        for i, task in enumerate(tasks):
+            branch = f"lunkagent/agent-{i}"
+            path = repo / ".worktrees" / f"agent-{i}"
+            ok = prepare_worktree(repo, path, branch)
+            agents.append({"index": i, "status": "running" if ok else "failed",
+                           "model": model, "branch": branch, "log_tail": ""})
+            if not ok:
+                orch.emit("error", f"worktree failed for agent {i}", i)
+        with orch.lock:
+            orch.agents = agents
+
+        def work(i, brief, path):
+            text, code = run_stream(
+                orch, split_cmd(WORK_CMD) + WORK_ARGS + ["-p", brief],
+                path, "agent", i, WORK_TIMEOUT)
+            tail = text.splitlines()[-1][:200] if text.splitlines() else ""
+            with orch.lock:
+                agents[i]["status"] = "done" if code == 0 else "failed"
+                agents[i]["log_tail"] = tail
+
+        threads = [threading.Thread(
+            target=work,
+            args=(a["index"], tasks[a["index"]]["brief"],
+                  repo / ".worktrees" / f"agent-{a['index']}"),
+            daemon=True)
+            for a in agents if a["status"] == "running"]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if orch.stopped():
+            return
+
+        #Validator phase: commit, merge one at a time, then verify
+        orch.set_phase("validator")
+        for agent in agents:
+            path = repo / ".worktrees" / f"agent-{agent['index']}"
+            title = tasks[agent["index"]]["title"]
+            if not commit_worktree(path, title):
+                agent["status"] = "failed"
+                orch.emit("error", f"commit failed for agent {agent['index']}",
+                          agent["index"])
+        for agent in agents:
+            if orch.stopped():
+                return
+            branch = agent["branch"]
+            if git(repo, "rev-parse", "--verify", branch).returncode != 0:
+                agent["status"] = "failed"
+                orch.emit("error", f"no branch {branch}", agent["index"])
+                continue
+            ok, why = merge_branch(repo, branch)
+            if ok:
+                orch.emit("validator", f"merged {branch}", agent["index"])
+            else:
+                agent["status"] = "failed"
+                orch.emit("error",
+                          f"merge failed on {branch}: {why}; branch kept",
+                          agent["index"])
+
+        verify_ok = True
+        for cmd in plan["verify"]:
+            if orch.stopped():
+                return
+            try:
+                r = subprocess.run(cmd, shell=True, cwd=str(repo),
+                                   capture_output=True, text=True,
+                                   timeout=WORK_TIMEOUT)
+                code = r.returncode
+                text = (r.stdout + r.stderr).strip()
+            except subprocess.TimeoutExpired:
+                code, text = 124, "timeout"
+            for line in text.splitlines():
+                orch.emit("validator", f"verify: {line}")
+            orch.emit("validator", f"verify exit {code}: {cmd}")
+            if code != 0:
+                verify_ok = False
+
+        ok = verify_ok and bool(agents) and all(
+            a["status"] == "done" for a in agents)
+        if orch.stopped():
+            return
+        orch.set_phase("done" if ok else "failed")
+        notify(f"lunkagent {job['id']}: {orch.phase}")
+    except Exception as exc:  #Keep the service up on any job fault
+        orch.emit("error", f"job failed: {exc}")
+        orch.set_phase("failed")
+    finally:
+        with orch.lock:
+            job["running"] = False
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    server_version = "lunkagent-orch"
+
+    def log_message(self, *args):
+        pass
+
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if url.path == "/api/v1/state":
+            return self.send_json(ORCH.state())
+        if url.path == "/api/v1/stream":
+            try:
+                after = int(parse_qs(url.query).get("after_event_id", ["0"])[0])
+            except ValueError:
+                after = 0
+            return self.stream(after)
+        self.send_json({"ok": False, "reason": "not found"}, 404)
+
+    def stream(self, cursor):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        try:
+            while not SHUTDOWN.is_set():
+                rows = ORCH.log.after(cursor)
+                for ev in rows:
+                    cursor = ev["event_id"]
+                    self.wfile.write(
+                        f"id: {cursor}\ndata: {json.dumps(ev)}\n\n".encode())
+                if not rows:
+                    self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+                time.sleep(0.25)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        self.close_connection = True
+
+    def do_POST(self):
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(size) or b"{}")
+        except (ValueError, TypeError):
+            body = {}
+        path = urlparse(self.path).path
+        if path == "/api/v1/chat/send":
+            return self.send_json(ORCH.send(body))
+        if path == "/api/v1/stop":
+            return self.send_json(ORCH.stop())
+        self.send_json({"ok": False, "reason": "not found"}, 404)
+
+def main():
+    global ORCH
+    ORCH = Orch(Log(DB_PATH))
+    httpd = ThreadingHTTPServer((BIND, PORT), Handler)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def _term(signum, frame):
+        SHUTDOWN.set()
+
+    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGINT, _term)
+    print(f"orchestrator on {BIND}:{PORT}", flush=True)
+    while not SHUTDOWN.wait(0.5):
+        pass
+    ORCH.kill_all()
+    httpd.shutdown()
+    print("orchestrator stopped", flush=True)
+
+
+if __name__ == "__main__":
+    main()

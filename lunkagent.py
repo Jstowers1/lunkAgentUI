@@ -41,6 +41,7 @@ CONFIG_DIR = Path.home() / ".config" / "lunkagent"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 THEME_CSS = REPO_DIR / "theme" / "lunkserver-dark.css"
 VERTICAL_CSS = REPO_DIR / "theme" / "vertical.css"
+RAILS_CSS = REPO_DIR / "theme" / "rails.css"
 INJECT_JS = REPO_DIR / "theme" / "inject.js"
 SOUND_COMPLETE = REPO_DIR / "sounds" / "complete.wav"
 SOUND_ATTENTION = REPO_DIR / "sounds" / "attention.wav"
@@ -135,7 +136,7 @@ separator { background: #374151; }
 
 #Optional panes
 #Each module is standalone and may be missing, the app must still start
-from lunkagent_api import Api
+from lunkagent_api import Api, orch_base_for
 
 try:
     from lunkagent_swarm import SwarmPane, load_children, running_count
@@ -154,6 +155,12 @@ try:
 except Exception:
     VaultPane = None
     find_vault = None
+
+#Orchestrator rails and phase bar, optional so a broken module cannot stop the app
+try:
+    import lunkagent_orch as orch
+except Exception:
+    orch = None
 
 #Sidebar buttons post this, the native side opens the matching tab
 PANE_TABS = {"usage": 1, "vault": 2, "subagents": 0}
@@ -299,6 +306,17 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
         self._pane_at = 0.0
         self._api = Api("")
         self._seen_running = 0
+        self._orch_state = None
+        self._poller = None
+        self._planner = None
+        self._coder = None
+        self._phase = None
+        self._center_rail = None
+        self._center_page = None
+        self._center_rail_side = None
+        self._rail_at = 0.0
+        self._project_label = None
+        self._last_phase = None
 
     def start(self, theme_css: str, vertical_css: str):
         self._theme_css = theme_css
@@ -306,16 +324,41 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
         self.set_title(APP_NAME)
         self.set_default_size(1280, 800)
         self.connect("key-press-event", self._on_keypress)
+        if orch is not None:
+            orch.install_css(RAILS_CSS)
 
-        #root box holds the update bar and the content area
+        #root box holds the update bar, the header and the content area
         self._root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.add(self._root)
+
+        self._header = self._build_header()
+        self._root.pack_start(self._header, False, False, 0)
+
+        #body row holds the Planner rail, the center column and the Coder rail
+        self._body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self._root.pack_end(self._body, True, True, 0)
+
+        self._planner = orch.Rail("planner", on_open=self.open_rail) if orch else None
+        if self._planner is not None:
+            self._body.pack_start(self._planner, False, False, 0)
+
+        self._center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._body.pack_start(self._center, True, True, 0)
+
+        self._phase = orch.PhaseBar() if orch else None
+        if self._phase is not None:
+            self._center.pack_start(self._phase, False, False, 0)
 
         #A stack swaps the page for a pane, so the webview is never destroyed
         self._stack = Gtk.Stack()
         self._stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self._stack.set_transition_duration(120)
-        self._root.pack_end(self._stack, True, True, 0)
+        self._center.pack_end(self._stack, True, True, 0)
+
+        self._coder = orch.Rail("coder", on_open=self.open_rail) if orch else None
+        if self._coder is not None:
+            self._body.pack_end(self._coder, False, False, 0)
+
         self._content_area = None  #holds setup screen or webview
         self._update_bar = None
 
@@ -329,6 +372,27 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
 
         #Popup when delegated children start, works without opening the window first
         GLib.timeout_add_seconds(5, self._poll_children)
+
+    def _build_header(self):
+        """App name on the left, the current project on the right."""
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        bar.get_style_context().add_class("app-header")
+        logo = Gtk.Label(label="\u25c6")
+        logo.get_style_context().add_class("header-logo")
+        bar.pack_start(logo, False, False, 0)
+        title = Gtk.Label(label=APP_NAME)
+        title.get_style_context().add_class("header-title")
+        bar.pack_start(title, False, False, 0)
+        self._project_label = Gtk.Label(label="No project")
+        self._project_label.get_style_context().add_class("header-project")
+        bar.pack_end(self._project_label, False, False, 0)
+        return bar
+
+    def _set_shell_visible(self, visible: bool):
+        """Hide the phase bar and both rails on the setup screen."""
+        for widget in (self._planner, self._phase, self._coder):
+            if widget is not None:
+                widget.set_visible(visible)
 
     def _poll_children(self):
         """Show the subagent pane at the top right when new children run"""
@@ -364,6 +428,10 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
     #Setup screen
 
     def show_setup(self):
+        self._stop_poller()
+        self._apply_orch_state({})
+        if self._project_label is not None:
+            self._project_label.set_text("No project")
         self._clear_child()
         self._webview = None
 
@@ -419,6 +487,7 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
                 outer.pack_start(srv_btn, False, False, 0)
 
         self._set_content(outer)
+        self._set_shell_visible(False)
         if not servers:
             entry.grab_focus()
 
@@ -438,10 +507,14 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
 
     #Webview
 
-    def show_webview(self, url: str):
+    def show_webview(self, url: str, poll: bool = True):
         self._clear_child()
         self._url = url
-        self._api = Api(url)
+        self._api = Api(url, orch_base_for(url))
+        self._orch_state = None
+        self._last_phase = None
+        if self._project_label is not None:
+            self._project_label.set_text("No project")
 
         self._webview = WebKit2.WebView()
         self._webview.get_settings().set_enable_developer_extras(True)
@@ -482,10 +555,17 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
         ucom.register_script_message_handler("lunkPane")
         ucom.connect("script-message-received::lunkPane", self._on_pane_message)
 
+        #The composer smart toggle posts here
+        ucom.register_script_message_handler("lunkOrch")
+        ucom.connect("script-message-received::lunkOrch", self._on_orch_message)
+
         self._webview.connect("decide-policy", self._on_decide_policy)
         self._webview.load_uri(url)
 
         self._set_content(self._webview)
+        self._set_shell_visible(True)
+        self._apply_orch_state({})
+        self._start_poller(poll)
 
     def _payload(self, js_result) -> dict:
         """Read a posted object as a dict, to_string gives [object Object]"""
@@ -574,6 +654,141 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
         cfg["vault"] = path
         save_config(cfg)
 
+    #Orchestrator
+
+    def _on_orch_message(self, ucom, js_result):
+        """The page posted a smart send, a stop, or a mode change."""
+        data = self._payload(js_result)
+        action = str(data.get("action") or "send")
+        if action == "stop":
+            self.orch_stop()
+            return
+        if action != "send":
+            return
+        prompt = str(data.get("prompt") or "").strip()
+        if prompt:
+            self.orch_send(prompt, mode=str(data.get("mode") or "smart"))
+
+    def _push_phase(self, phase: str):
+        """Tell the page which phase runs, its STOP chip follows."""
+        if self._webview is None:
+            return
+        try:
+            script = "window.postMessage(%s, '*');" % json.dumps(
+                {"lunk": "phase", "phase": phase})
+            self._webview.run_javascript(script, None, None, None)
+        except Exception:
+            pass
+
+    def _start_poller(self, poll: bool = True):
+        """Poll the orchestrator while this server is connected."""
+        self._stop_poller()
+        if orch is None:
+            return
+        self._poller = orch.OrchPoller(self._api, self._apply_orch_state)
+        if poll:
+            self._poller.start()
+
+    def _stop_poller(self):
+        if self._poller is not None:
+            self._poller.stop()
+            self._poller = None
+
+    def _apply_orch_state(self, state):
+        """Paint the phase bar and both rails from one state object."""
+        self._orch_state = state if isinstance(state, dict) else {}
+        try:
+            if self._phase is not None:
+                self._phase.apply_state(self._orch_state)
+            for rail in (self._planner, self._coder):
+                if rail is not None:
+                    rail.apply_state(self._orch_state)
+            if self._center_rail is not None:
+                self._center_rail.apply_state(self._orch_state)
+            job = self._orch_state.get("job") or {}
+            cwd = str(job.get("cwd") or "")
+            if cwd and self._project_label is not None:
+                name = os.path.basename(cwd.rstrip("/")) or cwd
+                self._project_label.set_text(name)
+            phase = str(self._orch_state.get("phase") or "idle")
+            if phase != self._last_phase:
+                self._last_phase = phase
+                self._push_phase(phase)
+        except Exception:
+            pass
+
+    def _project_dir(self) -> str:
+        """The project the job runs in, the last job first."""
+        job = (self._orch_state or {}).get("job") or {}
+        cwd = str(job.get("cwd") or "")
+        if not cwd:
+            cwd = str(load_config().get("cwd") or "")
+        return cwd or str(REPO_DIR)
+
+    def orch_send(self, prompt: str, cwd: str | None = None, mode: str = "smart"):
+        """Send one prompt to the pipeline. Returns the reply or None."""
+        if not prompt:
+            return None
+        result = self._api.orch_send(prompt, cwd or self._project_dir(), mode)
+        if self._poller is not None:
+            self._poller.wake()
+        return result
+
+    def orch_stop(self):
+        """Stop the running job. Returns the reply or None."""
+        result = self._api.orch_stop()
+        if self._poller is not None:
+            self._poller.wake()
+        return result
+
+    def open_rail(self, side: str):
+        """Swap the expanded rail into the center stack."""
+        #One click can fire twice, ignore the repeat
+        now = time.monotonic()
+        if side == self._center_rail_side and now - self._rail_at < 0.4:
+            return
+        self._rail_at = now
+        self._center_rail_side = side
+
+        if self._center_page is not None:
+            self._stack.remove(self._center_page)
+            self._center_page.destroy()
+            self._center_page = None
+            self._center_rail = None
+        if orch is None:
+            return
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        bar.set_margin_top(6)
+        bar.set_margin_bottom(6)
+        bar.set_margin_start(10)
+        bar.set_margin_end(10)
+        back = Gtk.Button(label="\u2039 Back")
+        back.get_style_context().add_class("switch")
+        back.connect("clicked", self._close_rail)
+        bar.pack_start(back, False, False, 0)
+        title = Gtk.Label(label=orch.Rail.TITLES.get(side, "Rail"))
+        title.get_style_context().add_class("subtitle")
+        bar.pack_start(title, False, False, 0)
+
+        rail = orch.Rail(side)
+        rail.set_wide(True)
+        rail.apply_state(self._orch_state or {})
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        box.pack_start(bar, False, False, 0)
+        box.pack_start(rail, True, True, 0)
+        self._center_rail = rail
+        self._center_page = box
+        self._stack.add_named(box, "rail")
+        #A hidden child cannot become the visible one, so show it first
+        box.show_all()
+        self._stack.set_visible_child_name("rail")
+
+    def _close_rail(self, _button=None):
+        self._center_rail_side = None
+        self._stack.set_visible_child_name("main")
+
     def _on_decide_policy(self, webview, decision, decision_type):
         if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
             uri = decision.get_navigation_action().get_request().get_uri()
@@ -599,6 +814,12 @@ class LunkAgentWindow(Gtk.ApplicationWindow):
 
     def _set_content(self, widget):
         """Swap the main content page, the pane page is separate"""
+        if self._center_page is not None:
+            self._stack.remove(self._center_page)
+            self._center_page.destroy()
+            self._center_page = None
+            self._center_rail = None
+            self._center_rail_side = None
         if self._pane is not None:
             self._stack.remove(self._pane)
             self._pane.destroy()

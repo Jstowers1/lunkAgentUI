@@ -1,0 +1,14 @@
+[Unit]
+Description=LunkAgent 2.0 orchestrator
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/lunkman/Documents/lunkAgent
+Environment=ORCH_BIND=100.116.126.23
+ExecStart=/usr/bin/env python3 /home/lunkman/Documents/lunkAgent/orchestrator.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

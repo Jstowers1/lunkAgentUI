@@ -31,6 +31,33 @@ and injects a custom dark theme with vertical monitor support.
 - **Zero attack surface.** No server processes start. No ports open. All auth
   and session handling stays in the Hermes WebUI server.
 
+## LunkAgent 2.0
+
+A second small service sits next to the WebUI and runs the smart pipeline:
+plan, fan out workers, validate. The GTK shell stays a thin client.
+
+- **Smart toggle.** A `SMART` chip sits in the composer chip row next to the
+  model and workspace chips. The state is kept in `localStorage` under
+  `lunk-smart`. While it is on, a non-empty prompt goes to the native
+  `lunkOrch` bridge as `{action: "send", prompt, mode: "smart"}` instead of
+  the page `send()`. A red `STOP` chip shows only while a job runs and posts
+  `{action: "stop"}`.
+- **Two services.** `lunkagent.py` is the GTK3 and WebKit2 shell and opens no
+  ports. `orchestrator.py` is the pipeline and serves
+  `http://100.116.126.23:8788` on the Tailscale interface only. Both are user
+  services. `install.sh` installs `lunkagent-orchestrator.service` into
+  `~/.config/systemd/user`, reloads the unit and restarts it.
+- **Config.** The environment table, the API and the pipeline steps are in
+  [docs/V2.md](docs/V2.md).
+
+```bash
+python3 test_orchestrator.py   # service, end to end, fake agents
+python3 test_contract.py       # WebUI shapes
+python3 -c "import lunkagent"  # shell imports
+node --check theme/inject.js   # injected page script
+bash -n install.sh             # installer syntax
+```
+
 ## Tech Stack
 
 | Layer | Technology |
@@ -223,7 +250,10 @@ lunkagent_vault.py              Vault pane: folder discovery, link graph and not
 vault/viewer.html               Offline canvas graph for the vault tab
 theme/lunkserver-dark.css       Dark theme via CSS variable overrides
 theme/vertical.css              Portrait, narrow and half view layout, triggered by JS class
-theme/inject.js                 Force dark mode, scroll-pinning fix, notification bridge
+theme/inject.js                 Force dark mode, scroll-pinning fix, notification bridge, SMART and STOP chips
+orchestrator.py                 LunkAgent 2.0 pipeline: plan, fan out workers, validate
+lunkagent-orchestrator.service  systemd user unit for the orchestrator
+docs/V2.md                      LunkAgent 2.0 API, pipeline, env table and checks
 sounds/complete.wav             Chime on task completion
 sounds/attention.wav            Tone when attention is needed
 ios/                            SwiftUI WebKit client for the iPhone Duo
@@ -244,7 +274,9 @@ same mechanism the WebUI uses for its built-in skins.
 
 ## Security
 
-- **Client only.** No server processes start. No ports open.
+- **Client only shell.** The GTK app starts no server process and opens no
+  port. The orchestrator is the only listener, and it binds the Tailscale
+  interface only.
 - **No secrets in the repo.** No API keys, tokens, or passwords stored or
   committed.
 - **External links open in the default browser.** Navigation outside the

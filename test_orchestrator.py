@@ -1,0 +1,250 @@
+"""Contract and end-to-end checks for the orchestrator service.
+
+The rails and the phase bar read this API. When a shape changes, this fails
+first, so the fix is one place.
+
+    python3 test_orchestrator.py
+
+The test starts a real service on a free port with fake agent commands, so it
+needs no model key and no network. ORCH_PLAN_CMD and ORCH_WORK_CMD replace
+agy and omp.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+STATE = ("phase", "job", "plan", "agents", "last_event_id")
+AGENT = ("index", "status", "model", "branch", "log_tail")
+EVENT = ("event_id", "job_id", "phase", "kind", "agent", "text", "ts")
+TASK = ("title", "brief")
+
+PLAN = {
+    "summary": "Two independent files",
+    "tasks": [
+        {"title": "Write a", "brief": "Create a.txt with the word a"},
+        {"title": "Write b", "brief": "Create b.txt with the word b"},
+    ],
+    "verify": ["test -f a.txt", "test -f b.txt"],
+}
+
+
+def need(obj, keys, where):
+    missing = set(keys) - set(obj)
+    assert not missing, f"{where}: missing {sorted(missing)}"
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def get(url):
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+
+def post(url, body):
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+
+def read_stream(base, after=0, want=1, limit=30.0):
+    """Read SSE events until want events arrive or the time limit passes"""
+    out, end = [], time.monotonic() + limit
+    with urllib.request.urlopen(f"{base}/api/v1/stream?after_event_id={after}",
+                                timeout=limit + 5) as r:
+        for raw in r:
+            line = raw.decode("utf-8", "replace").strip()
+            if line.startswith("data:"):
+                out.append(json.loads(line[5:].strip()))
+                if len(out) >= want:
+                    break
+            if time.monotonic() > end:
+                break
+    return out
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args],
+                          capture_output=True, text=True)
+
+
+def make_repo() -> Path:
+    repo = Path(tempfile.mkdtemp(prefix="orch-repo-"))
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.email", "t@t")
+    git(repo, "config", "user.name", "t")
+    (repo / "README.md").write_text("base\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "base")
+    return repo
+
+
+def make_fake_agents(bin_dir: Path, plan: dict):
+    """Two small shell agents, no model needed"""
+    planner = bin_dir / "plan.sh"
+    planner.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps(plan) + "\nEOF\n")
+    worker = bin_dir / "work.sh"
+    #The brief is the last argument, so the file name comes from it
+    worker.write_text(
+        "#!/bin/sh\n"
+        "echo working on: $*\n"
+        "for f in a b; do\n"
+        "  case \"$*\" in *\"$f.txt\"*) echo $f > $f.txt;; esac\n"
+        "done\n"
+        "echo done\n")
+    for p in (planner, worker):
+        p.chmod(0o755)
+    return planner, worker
+
+
+def duplicate_case():
+    """A stray untracked copy of a branch file does not block the merge"""
+    import orchestrator as svc
+
+    repo = make_repo()
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "a.txt").write_text("a\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "side")
+    git(repo, "checkout", "-q", "main")
+    #Same content in the repo root, untracked
+    (repo / "a.txt").write_text("a\n")
+    ok, why = svc.merge_branch(repo, "side")
+    assert ok, why
+    assert git(repo, "ls-files", "a.txt").stdout.strip() == "a.txt", "a.txt untracked"
+    shutil.rmtree(repo, ignore_errors=True)
+
+    #A different copy is a real conflict and is left in place
+    repo = make_repo()
+    git(repo, "checkout", "-q", "-b", "side2")
+    (repo / "b.txt").write_text("branch\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "side2")
+    git(repo, "checkout", "-q", "main")
+    (repo / "b.txt").write_text("mine\n")
+    ok, why = svc.merge_branch(repo, "side2")
+    assert not ok and "b.txt" in why, why
+    assert (repo / "b.txt").read_text() == "mine\n", "user file was overwritten"
+    shutil.rmtree(repo, ignore_errors=True)
+    print("duplicate untracked ok")
+
+
+def run():
+    duplicate_case()
+    bin_dir = Path(tempfile.mkdtemp(prefix="orch-bin-"))
+    db = Path(tempfile.mkdtemp(prefix="orch-db-")) / "events.db"
+    repo = make_repo()
+    planner, worker = make_fake_agents(bin_dir, PLAN)
+    port = free_port()
+    env = dict(os.environ,
+               ORCH_PORT=str(port),
+               ORCH_BIND="127.0.0.1",
+               ORCH_DB=str(db),
+               ORCH_PLAN_CMD=str(planner),
+               ORCH_WORK_CMD=str(worker),
+               ORCH_MAX_AGENTS="4",
+               NTFY_TOPIC="")
+    proc = subprocess.Popen([sys.executable, str(HERE / "orchestrator.py")],
+                            env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                state = get(base + "/api/v1/state")
+                break
+            except Exception:
+                if proc.poll() is not None:
+                    raise AssertionError("service exited: " + proc.stdout.read())
+                time.sleep(0.1)
+        else:
+            raise AssertionError("service did not start")
+
+        need(state, STATE, "state")
+        assert state["phase"] == "idle", state["phase"]
+        assert state["agents"] == [], state["agents"]
+
+        #A stale cursor replays nothing and does not block
+        assert read_stream(base, after=10**9, want=1, limit=1.0) == []
+
+        res = post(base + "/api/v1/chat/send",
+                   {"prompt": "make two files", "mode": "smart", "cwd": str(repo)})
+        assert res.get("ok") is True, res
+        job_id = res["job_id"]
+
+        #Wait for the pipeline to finish
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            state = get(base + "/api/v1/state")
+            if state["phase"] in ("done", "failed"):
+                break
+            time.sleep(0.2)
+        assert state["phase"] == "done", f"phase {state['phase']}"
+        assert state["job"]["id"] == job_id
+
+        #Plan came back in the contract shape
+        need(state["plan"], ("summary", "tasks"), "plan")
+        assert len(state["plan"]["tasks"]) == 2, state["plan"]
+        need(state["plan"]["tasks"][0], TASK, "plan.tasks[0]")
+
+        #Both workers ran and merged
+        assert len(state["agents"]) == 2, state["agents"]
+        for agent in state["agents"]:
+            need(agent, AGENT, "agents[]")
+            assert agent["status"] == "done", agent
+        assert (repo / "a.txt").exists(), "a.txt did not merge"
+        assert (repo / "b.txt").exists(), "b.txt did not merge"
+
+        #Event log is ordered, replayable, and carries the phases
+        events = read_stream(base, after=0, want=10_000, limit=3.0)
+        assert events, "no events"
+        for ev in events:
+            need(ev, EVENT, "events[]")
+        ids = [e["event_id"] for e in events]
+        assert ids == sorted(ids), "event ids are not monotonic"
+        assert len(ids) == len(set(ids)), "duplicate event ids"
+        phases = {e["phase"] for e in events}
+        for want_phase in ("orchestrator", "worker", "validator"):
+            assert want_phase in phases, f"no {want_phase} event"
+        assert state["last_event_id"] == max(ids), "last_event_id is stale"
+
+        #A cursor in the middle replays only the tail
+        tail = read_stream(base, after=ids[len(ids) // 2], want=1, limit=3.0)
+        assert tail and tail[0]["event_id"] > ids[len(ids) // 2]
+
+        #Stop on an idle service is a no-op, not an error
+        assert post(base + "/api/v1/stop", {}).get("ok") is True
+
+        #A second job replaces the first without a restart
+        res2 = post(base + "/api/v1/chat/send",
+                    {"prompt": "again", "mode": "smart", "cwd": str(repo)})
+        assert res2["job_id"] != job_id, "job id reused"
+        print("orchestrator ok: 2 agents, merged, %d events" % len(events))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(bin_dir, ignore_errors=True)
+        shutil.rmtree(db.parent, ignore_errors=True)
+        shutil.rmtree(repo, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    run()
