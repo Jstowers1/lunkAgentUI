@@ -51,10 +51,15 @@ update-desktop-database "$APP_DIR" 2>/dev/null || true
 
 #Orchestrator user service
 #Rewrite the repo path so the unit runs from the install dir
+#Bind the Tailscale address only, detected here and never committed
+ORCH_IP="$(tailscale ip -4 2>/dev/null | head -1)"
+[ -n "$ORCH_IP" ] || ORCH_IP="127.0.0.1"
 UNIT_DIR="$HOME/.config/systemd/user"
 mkdir -p "$UNIT_DIR"
 sed "s|/home/lunkman/Documents/lunkAgent|$INSTALL_DIR|g" \
     "$INSTALL_DIR/lunkagent-orchestrator.service" > "$UNIT_DIR/lunkagent-orchestrator.service"
+sed -i "/^WorkingDirectory=/a Environment=ORCH_BIND=$ORCH_IP" \
+    "$UNIT_DIR/lunkagent-orchestrator.service"
 systemctl --user daemon-reload
 systemctl --user enable lunkagent-orchestrator.service
 systemctl --user restart lunkagent-orchestrator.service
@@ -62,4 +67,4 @@ systemctl --user restart lunkagent-orchestrator.service
 echo ""
 echo "═══ Done! ═══"
 echo "Launch from your app menu, or run: lunkagent"
-echo "Orchestrator: http://100.116.126.23:8788"
+echo "Orchestrator: http://$ORCH_IP:8788"

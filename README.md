@@ -43,8 +43,8 @@ plan, fan out workers, validate. The GTK shell stays a thin client.
   the page `send()`. A red `STOP` chip shows only while a job runs and posts
   `{action: "stop"}`.
 - **Two services.** `lunkagent.py` is the GTK3 and WebKit2 shell and opens no
-  ports. `orchestrator.py` is the pipeline and serves
-  `http://100.116.126.23:8788` on the Tailscale interface only. Both are user
+  ports. `orchestrator.py` is the pipeline and serves port 8788 on the
+  Tailscale interface only. Both are user
   services. `install.sh` installs `lunkagent-orchestrator.service` into
   `~/.config/systemd/user`, reloads the unit and restarts it.
 - **Config.** The environment table, the API and the pipeline steps are in
