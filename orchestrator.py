@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 PORT = int(os.environ.get("ORCH_PORT", "8788"))
 BIND = os.environ.get("ORCH_BIND", "0.0.0.0")
@@ -34,6 +35,23 @@ PLAN_TIMEOUT = float(os.environ.get("ORCH_PLAN_TIMEOUT", "600"))
 WORK_TIMEOUT = float(os.environ.get("ORCH_WORK_TIMEOUT", "1800"))
 VAULT = os.environ.get("ORCH_VAULT", "")
 NTFY = os.environ.get("NTFY_TOPIC", "")
+#The app talks only to this service; WebUI calls are proxied under /webui/
+def _webui_base():
+    env = os.environ.get("ORCH_WEBUI")
+    if env:
+        return env.rstrip("/")
+    #The WebUI binds the Tailscale address, not loopback
+    try:
+        out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True,
+                             text=True, timeout=5).stdout.split()
+        if out:
+            return f"http://{out[0]}:8787"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "http://127.0.0.1:8787"
+
+
+WEBUI_BASE = _webui_base()
 
 SHUTDOWN = threading.Event()
 ORCH = None
@@ -483,16 +501,31 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def cors(self):
+        """Allow the desktop and iOS shells, which run on their own origin."""
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
     def send_json(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.cors()
         self.end_headers()
         self.wfile.write(body)
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         url = urlparse(self.path)
+        if url.path.startswith("/webui/"):
+            return self.proxy("GET", url.path[6:] + (f"?{url.query}" if url.query else ""))
         if url.path == "/api/v1/state":
             return self.send_json(ORCH.state())
         if url.path == "/api/v1/stream":
@@ -507,6 +540,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.cors()
         self.end_headers()
         try:
             while not SHUTDOWN.is_set():
@@ -524,17 +558,56 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def do_POST(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(size) if size else b""
+        path = urlparse(self.path).path
+        if path.startswith("/webui/"):
+            return self.proxy("POST", path[6:], raw)
         try:
-            size = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(size) or b"{}")
+            body = json.loads(raw or b"{}")
         except (ValueError, TypeError):
             body = {}
-        path = urlparse(self.path).path
         if path == "/api/v1/chat/send":
             return self.send_json(ORCH.send(body))
         if path == "/api/v1/stop":
             return self.send_json(ORCH.stop())
         self.send_json({"ok": False, "reason": "not found"}, 404)
+
+    def proxy(self, method, path, raw=b""):
+        """Forward to the WebUI so the app has one origin and no CORS wall.
+
+        The Origin, Referer and Cookie headers are dropped on purpose: the
+        upstream CSRF gate must see this as a server-to-server call.
+        """
+        url = WEBUI_BASE + path
+        req = Request(url, data=raw or None, method=method)
+        for head in ("Content-Type", "Accept", "Last-Event-ID"):
+            if self.headers.get(head):
+                req.add_header(head, self.headers[head])
+        try:
+            res = urlopen(req, timeout=600)
+        except HTTPError as e:
+            res = e
+        except OSError:
+            return self.send_json({"ok": False, "reason": "webui unreachable"}, 502)
+        code = int(getattr(res, "status", 200) or 200)
+        self.send_response(code)
+        self.send_header("Content-Type", res.headers.get(
+            "Content-Type", "application/json"))
+        self.send_header("Cache-Control", "no-cache")
+        self.cors()
+        self.end_headers()
+        try:
+            while True:
+                chunk = res.read(4096)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.close_connection = True
 
 def main():
     global ORCH

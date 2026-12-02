@@ -2,3 +2,10 @@ __pycache__/
 *.pyc
 .env
 *.log
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+.venv/
+.worktrees/
+*.db

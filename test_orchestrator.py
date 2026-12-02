@@ -179,6 +179,10 @@ def run():
         assert state["phase"] == "idle", state["phase"]
         assert state["agents"] == [], state["agents"]
 
+        #The shells run on their own origin, so every reply carries CORS
+        with urllib.request.urlopen(base + "/api/v1/state", timeout=5) as r:
+            assert r.headers.get("Access-Control-Allow-Origin") == "*", "no CORS header"
+
         #A stale cursor replays nothing and does not block
         assert read_stream(base, after=10**9, want=1, limit=1.0) == []
 

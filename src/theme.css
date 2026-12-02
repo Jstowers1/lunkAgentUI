@@ -1,0 +1,76 @@
+/*LunkAgent theme. Dark palette shared with the old GTK shell.*/
+@import "tailwindcss";
+
+@theme {
+  --color-ink: #0b1020;
+  --color-panel: #111827;
+  --color-raise: #1f2937;
+  --color-line: #374151;
+  --color-fg: #e5e7eb;
+  --color-mute: #9ca3af;
+  --color-accent: #3b82f6;
+  --color-done: #22c55e;
+  --color-fail: #ef4444;
+  --color-idle: #6b7280;
+  --font-mono: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--color-ink);
+  color: var(--color-fg);
+  font-family: var(--font-mono);
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/*Safe area for the iPhone notch and home bar*/
+.safe-t {
+  padding-top: env(safe-area-inset-top);
+}
+.safe-b {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/*Vertical rail label, one letter per line like the wireframe*/
+.rail-letters {
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  letter-spacing: 0.35em;
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line) transparent;
+}
+.scroll-thin::-webkit-scrollbar {
+  width: 8px;
+}
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: var(--color-line);
+  border-radius: 4px;
+}
+
+/*Thinking dots*/
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.pulse {
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+textarea {
+  field-sizing: content;
+}

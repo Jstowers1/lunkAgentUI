@@ -1,0 +1,108 @@
+name: build-ios
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BUILD_NUMBER: ${{ github.run_number }}0${{ github.run_attempt }}
+  TAG: ios-build-${{ github.run_number }}-${{ github.run_attempt }}
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ios
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install JS dependencies
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      - name: Init iOS project (only when missing)
+        run: |
+          if [ ! -d src-tauri/gen/apple ]; then
+            npm run tauri ios init
+          else
+            echo "src-tauri/gen/apple already exists, skipping init"
+          fi
+
+      # xcodebuild is called directly below, so beforeBuildCommand never runs.
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build unsigned app
+        working-directory: src-tauri/gen/apple
+        run: |
+          set -euo pipefail
+          PROJECT=$(ls -d ./*.xcodeproj | head -n1)
+          SCHEME=$(xcodebuild -list -project "$PROJECT" -json | jq -r '.project.schemes[0] // empty')
+          if [ -n "$SCHEME" ]; then
+            echo "project=$PROJECT scheme=$SCHEME"
+            SELECT=(-scheme "$SCHEME")
+          else
+            TARGET=$(xcodebuild -list -project "$PROJECT" -json | jq -r '.project.targets[0]')
+            echo "project=$PROJECT has no scheme, building target $TARGET"
+            SELECT=(-target "$TARGET")
+          fi
+          xcodebuild \
+            -project "$PROJECT" \
+            "${SELECT[@]}" \
+            -configuration release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Stamp build number and package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(ls -d src-tauri/gen/apple/build/Build/Products/Release-iphoneos/*.app | head -n1)
+          PLIST="$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsArbitraryLoads true" "$PLIST"
+          echo "CFBundleVersion=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+          rm -rf Payload LunkAgent-unsigned.ipa
+          mkdir -p Payload
+          ditto "$APP" "Payload/$(basename "$APP")"
+          zip -qry LunkAgent-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LunkAgent-unsigned-ipa
+          path: LunkAgent-unsigned.ipa
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$TAG" LunkAgent-unsigned.ipa \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "LunkAgent iOS $TAG" \
+            --notes "Unsigned iOS build of ${GITHUB_SHA} (run ${GITHUB_RUN_NUMBER}, attempt ${GITHUB_RUN_ATTEMPT}). Install with SideStore/AltStore."
