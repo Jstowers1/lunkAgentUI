@@ -27,9 +27,10 @@ DB_PATH = Path(os.environ.get("ORCH_DB",
 PLAN_CMD = os.environ.get("ORCH_PLAN_CMD", "agy")
 PLAN_ARGS = shlex.split(
     os.environ.get("ORCH_PLAN_ARGS", "--mode plan --dangerously-skip-permissions"))
-WORK_CMD = os.environ.get("ORCH_WORK_CMD", "agy")
-WORK_ARGS = shlex.split(
-    os.environ.get("ORCH_WORK_ARGS", "--dangerously-skip-permissions"))
+WORK_CMD = os.environ.get("ORCH_WORK_CMD", "pi")
+WORK_ARGS = shlex.split(os.environ.get(
+    "ORCH_WORK_ARGS",
+    "--provider deeprelay --model deepseek-v4.1-flash --no-session --approve"))
 MAX_AGENTS = int(os.environ.get("ORCH_MAX_AGENTS", "4"))
 PLAN_TIMEOUT = float(os.environ.get("ORCH_PLAN_TIMEOUT", "600"))
 WORK_TIMEOUT = float(os.environ.get("ORCH_WORK_TIMEOUT", "1800"))

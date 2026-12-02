@@ -5,6 +5,10 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/home/lunkman/Documents/lunkAgent
+#The DR key and the agent CLI settings live here, outside the repo
+EnvironmentFile=-%h/.config/lunkagent/env
+#pi lives in ~/.local/bin, which user units do not have on PATH
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/env python3 /home/lunkman/Documents/lunkAgent/orchestrator.py
 Restart=always
 RestartSec=2

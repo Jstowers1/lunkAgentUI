@@ -1,70 +1,127 @@
 #!/usr/bin/env bash
-#LunkAgent installer, run with curl pipe bash
+#LunkAgent 2.0 installer. One command sets up the backend, the pi harness,
+#and the desktop app. Re-run it to update.
 set -euo pipefail
 
-INSTALL_DIR="${LUNKAGENT_DIR:-$HOME/.local/share/lunkagent}"
-BIN_DIR="$HOME/.local/bin"
-REPO_URL="https://github.com/Jstowers1/lunkAgentUI.git"
+BRANCH="${LUNKAGENT_BRANCH:-feat/lunkagent-2.0}"
+REPO="https://github.com/Jstowers1/lunkAgent.git"
+DIR="${LUNKAGENT_DIR:-$HOME/.local/share/lunkAgent}"
+ENVFILE="$HOME/.config/lunkagent/env"
 
-echo "═══ LunkAgent Installer ═══"
-echo ""
+say() { printf '\n== %s\n' "$1"; }
+need() { command -v "$1" >/dev/null || { echo "missing: $1"; MISSING=1; }; }
 
-#Dependencies
-echo "→ Installing dependencies..."
-if command -v pacman &>/dev/null; then
-    sudo pacman -S --needed --noconfirm gtk3 python-gobject webkit2gtk-4.1
-elif command -v apt &>/dev/null; then
-    sudo apt install -y gir1.2-webkit2-4.1 gir1.2-gtk-3.0 python3-gi
-else
-    echo "⚠ Unknown package manager. Install manually: gtk3, python-gobject, webkit2gtk-4.1"
-fi
+MISSING=0
+say "Checking tools"
+need git; need node; need npm; need python3; need tailscale; need pi
 
-#Clone or update existing
-if [ -d "$INSTALL_DIR/.git" ]; then
-    echo "→ Updating existing install at $INSTALL_DIR"
-    git -C "$INSTALL_DIR" pull "$REPO_URL" main --ff-only
-else
-    echo "→ Cloning to $INSTALL_DIR"
-    git clone "$REPO_URL" "$INSTALL_DIR"
-fi
+if [ "$MISSING" = 1 ]; then
+  cat <<'EOF'
+Install what is missing, then run this again.
 
-#Launcher wrapper in local bin
-mkdir -p "$BIN_DIR"
-cat > "$BIN_DIR/lunkagent" << EOF
-#!/bin/bash
-cd "$INSTALL_DIR"
-exec python3 lunkagent.py "\$@"
+  Arch:   sudo pacman -S git nodejs npm python tailscale
+          curl -fsSL https://pi.sh/install | bash      # the pi harness
+  Debian: sudo apt install git nodejs npm python3 tailscale
+          curl -fsSL https://pi.sh/install | bash
+
+For the desktop binary only (not needed for the backend):
+
+  Arch:   sudo pacman -S rust webkit2gtk-4.1 gtk3 libappindicator-gtk3
+  Debian: sudo apt install cargo libwebkit2gtk-4.1-dev libgtk-3-dev \
+                       libayatana-appindicator3-dev
 EOF
-chmod +x "$BIN_DIR/lunkagent"
+  exit 1
+fi
 
-#App icon
-ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
-mkdir -p "$ICON_DIR"
-cp "$INSTALL_DIR/icons/lunkagent.svg" "$ICON_DIR/lunkagent.svg"
-gtk-update-icon-cache "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+say "Fetching $BRANCH"
+if [ -d "$DIR/.git" ]; then
+  git -C "$DIR" fetch -q origin "$BRANCH"
+  git -C "$DIR" checkout -q -B "$BRANCH" "origin/$BRANCH"
+else
+  git clone -q -b "$BRANCH" "$REPO" "$DIR"
+fi
 
-#Desktop entry
-APP_DIR="$HOME/.local/share/applications"
-mkdir -p "$APP_DIR"
-cp "$INSTALL_DIR/dev.lunkman.LunkAgent.desktop" "$APP_DIR/dev.lunkman.LunkAgent.desktop"
-update-desktop-database "$APP_DIR" 2>/dev/null || true
+say "The DR key"
+mkdir -p "$(dirname "$ENVFILE")"
+if [ ! -s "$ENVFILE" ]; then
+  KEY="${DEEPRELAY_API_KEY:-}"
+  if [ -z "$KEY" ]; then
+    read -rsp "DeepRelay API key: " KEY; echo
+  fi
+  printf 'DEEPRELAY_API_KEY=%s\n' "$KEY" > "$ENVFILE"
+  chmod 600 "$ENVFILE"
+  echo "saved to $ENVFILE"
+else
+  echo "keeping $ENVFILE"
+fi
 
-#Orchestrator user service
-#Rewrite the repo path so the unit runs from the install dir
-#Bind the Tailscale address only, detected here and never committed
-ORCH_IP="$(tailscale ip -4 2>/dev/null | head -1)"
-[ -n "$ORCH_IP" ] || ORCH_IP="127.0.0.1"
-UNIT_DIR="$HOME/.config/systemd/user"
-mkdir -p "$UNIT_DIR"
-sed "s|/home/lunkman/Documents/lunkAgent|$INSTALL_DIR|g" \
-    "$INSTALL_DIR/lunkagent-orchestrator.service" > "$UNIT_DIR/lunkagent-orchestrator.service"
-sed -i "/^WorkingDirectory=/a Environment=ORCH_BIND=$ORCH_IP" \
-    "$UNIT_DIR/lunkagent-orchestrator.service"
+say "Teaching pi about deeprelay"
+python3 - "$ENVFILE" <<'PY'
+import json, os, pathlib, sys
+key_file = pathlib.Path(sys.argv[1])
+models = {
+    "providers": {
+        "deeprelay": {
+            "baseUrl": "https://api.deeprelay.ai/v1",
+            "api": "openai-completions",
+            "apiKey": "$DEEPRELAY_API_KEY",
+            "compat": {"supportsDeveloperRole": False},
+            "models": [{"id": "deepseek-v4.1-flash",
+                        "contextWindow": 200000, "maxTokens": 32000}],
+        }
+    }
+}
+p = pathlib.Path.home() / ".pi" / "agent" / "models.json"
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(json.dumps(models, indent=2) + "\n")
+print("wrote", p)
+PY
+
+say "Building the frontend"
+cd "$DIR"
+npm install --no-audit --no-fund
+npm run build
+
+say "Installing the backend service"
+IP="$(tailscale ip -4 2>/dev/null | head -1)"; IP="${IP:-127.0.0.1}"
+UNIT="$HOME/.config/systemd/user/lunkagent-orchestrator.service"
+mkdir -p "$(dirname "$UNIT")"
+sed "s|/home/lunkman/Documents/lunkAgent|$DIR|g" \
+    "$DIR/lunkagent-orchestrator.service" > "$UNIT"
+sed -i "/^WorkingDirectory=/a Environment=ORCH_BIND=$IP" "$UNIT"
 systemctl --user daemon-reload
-systemctl --user enable lunkagent-orchestrator.service
+systemctl --user enable --now lunkagent-orchestrator.service
 systemctl --user restart lunkagent-orchestrator.service
 
-echo ""
-echo "═══ Done! ═══"
-echo "Launch from your app menu, or run: lunkagent"
-echo "Orchestrator: http://$ORCH_IP:8788"
+say "Checking it answers"
+for i in $(seq 1 20); do
+  if curl -fsS -m 2 "http://$IP:8788/api/v1/state" >/dev/null 2>&1; then
+    echo "backend up: http://$IP:8788"
+    break
+  fi
+  sleep 0.5
+  [ "$i" = 20 ] && { echo "backend did not answer, see:"; \
+    journalctl --user -u lunkagent-orchestrator.service -n 20 --no-pager; exit 1; }
+done
+
+say "Desktop binary"
+if command -v cargo >/dev/null; then
+  npm run tauri build
+  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+  install -m755 "$DIR/src-tauri/target/release/lunkagent" "$HOME/.local/bin/lunkagent"
+  cp "$DIR/dev.lunkman.LunkAgent.desktop" "$HOME/.local/share/applications/"
+  mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps"
+  cp "$DIR/icons/lunkagent.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/lunkagent.svg"
+  gtk-update-icon-cache "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+  echo "installed: lunkagent"
+else
+  echo "cargo not found, skipped. Run 'npm run tauri dev' in $DIR for now."
+fi
+
+cat <<EOF
+
+Done.
+  Server for the setup screen: http://$IP:8788
+  Run the app:                 lunkagent
+  Pipeline logs:               journalctl --user -u lunkagent-orchestrator -f
+EOF
