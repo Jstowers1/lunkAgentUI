@@ -8,6 +8,7 @@ export type SessionRow = {
   session_id: string;
   title?: string;
   last_message_at?: number;
+  model_provider?: string;
 };
 export type Plan = {
   summary: string;
@@ -20,13 +21,18 @@ export type Agent = {
   model: string;
   branch: string;
   log_tail: string;
+  title?: string;
+  brief?: string;
+  lines?: string[];
 };
 export type Job = {
   id: string;
   prompt: string;
   mode: string;
   cwd: string;
+  session_id?: string;
   running: boolean;
+  reason?: string;
 };
 export type OrchState = {
   phase: string;
@@ -35,11 +41,25 @@ export type OrchState = {
   agents: Agent[];
   last_event_id: number;
 };
+export type Transcript = {
+  ok: boolean;
+  reason?: string;
+  job?: Job;
+  planner?: string[];
+  notes?: string[];
+  agents?: Agent[];
+  planner_model?: string;
+  worker_model?: string;
+};
+export type UsageRow = { provider: string; input: number; output: number; chats: number };
+export type Usage = { ok: boolean; reason?: string; providers?: UsageRow[] };
 
 export type Config = {
   /** The one address the app talks to: the LunkAgent service. */
   server: string;
   cwd: string;
+  /** Monthly token cap per provider, keyed by provider id. 0 means no cap. */
+  limits: Record<string, number>;
 };
 
 const CONFIG_KEY = "lunkagent.config";
@@ -53,7 +73,7 @@ export function trimBase(url: string): string {
 }
 
 function blank(): Config {
-  return { server: "", cwd: "" };
+  return { server: "", cwd: "", limits: {} };
 }
 
 /** Config from the URL, so a link can open a known server.*/
@@ -61,7 +81,8 @@ export function configFromUrl(): Config | null {
   const q = new URLSearchParams(location.search);
   const server = q.get("server") || q.get("webui");
   if (!server) return null;
-  return { server: trimBase(server), cwd: q.get("cwd") || "" };
+  //A URL only overrides the address; stored settings such as limits stay
+  return { ...loadConfig(), server: trimBase(server), cwd: q.get("cwd") || loadConfig().cwd };
 }
 
 export function loadConfig(): Config {
@@ -91,8 +112,17 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { Accept: "application/json", ...(init?.headers || {}) },
   });
-  if (!res.ok) throw new Error(`${res.status} ${url}`);
+  //The URL never reaches the screen: it names hosts the user does not need
+  if (!res.ok) throw new Error(`the server answered ${res.status}`);
   return (await res.json()) as T;
+}
+
+function post<T>(url: string, body: unknown): Promise<T> {
+  return req<T>(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 }
 
 export const webui = {
@@ -100,31 +130,23 @@ export const webui = {
     return req(`${base}/webui/api/sessions?limit=100&include_archived=0`);
   },
   session(base: string, id: string): Promise<{
-    session: { messages?: Msg[]; model?: string };
+    session: { messages?: Msg[]; model?: string; title?: string };
   }> {
     return req(`${base}/webui/api/session?session_id=${encodeURIComponent(id)}`);
   },
   create(base: string, workspace: string): Promise<{ session_id: string }> {
-    return req(`${base}/webui/api/session/new`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ workspace: workspace || undefined }),
-    });
+    return post(`${base}/webui/api/session/new`, { workspace: workspace || undefined });
   },
   start(
     base: string,
     body: { session_id: string; message: string; workspace?: string },
   ): Promise<{ stream_id: string; effective_model?: string; title?: string }> {
-    return req(`${base}/webui/api/chat/start`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    return post(`${base}/webui/api/chat/start`, body);
   },
   cancel(base: string, streamId: string): Promise<unknown> {
-    return req(
+    return post(
       `${base}/webui/api/chat/cancel?stream_id=${encodeURIComponent(streamId)}`,
-      { method: "POST" },
+      {},
     );
   },
   streamUrl(base: string, streamId: string): string {
@@ -133,39 +155,45 @@ export const webui = {
 };
 
 export const orch = {
-  state(base: string): Promise<OrchState> {
-    return req(`${base}/api/v1/state`);
+  state(base: string, sid: string): Promise<OrchState> {
+    return req(`${base}/api/v1/state?session_id=${encodeURIComponent(sid)}`);
   },
   send(
     base: string,
-    prompt: string,
-    cwd: string,
+    body: { prompt: string; cwd: string; session_id: string },
   ): Promise<{ ok: boolean; job_id?: string; reason?: string }> {
-    return req(`${base}/api/v1/chat/send`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt, mode: "smart", cwd, action: "queue" }),
-    });
+    return post(`${base}/api/v1/chat/send`, { ...body, mode: "smart", action: "queue" });
+  },
+  job(base: string, sid: string): Promise<Transcript> {
+    return req(`${base}/api/v1/job?session_id=${encodeURIComponent(sid)}`);
+  },
+  usage(base: string): Promise<Usage> {
+    return req(`${base}/api/v1/usage`);
+  },
+  vaultTree(base: string): Promise<{ ok: boolean; files?: string[]; root?: string }> {
+    return req(`${base}/api/v1/vault`);
+  },
+  vaultFile(base: string, path: string): Promise<{ ok: boolean; text?: string }> {
+    return req(`${base}/api/v1/vault/file?path=${encodeURIComponent(path)}`);
+  },
+  vaultSave(base: string, path: string, text: string): Promise<{ ok: boolean }> {
+    return post(`${base}/api/v1/vault/file`, { path, text });
   },
   stop(base: string): Promise<{ ok: boolean }> {
-    return req(`${base}/api/v1/stop`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
+    return post(`${base}/api/v1/stop`, {});
   },
 };
 
 export const COLORS: Record<string, string> = {
-  done: "#22c55e",
-  running: "#3b82f6",
-  in_progress: "#3b82f6",
-  not_started: "#6b7280",
-  idle: "#6b7280",
-  failed: "#ef4444",
-  orchestrator: "#3b82f6",
-  worker: "#3b82f6",
-  validator: "#3b82f6",
+  done: "#34d399",
+  running: "#5b8cff",
+  in_progress: "#5b8cff",
+  not_started: "#64748b",
+  idle: "#64748b",
+  failed: "#f87171",
+  orchestrator: "#5b8cff",
+  worker: "#5b8cff",
+  validator: "#5b8cff",
 };
 
 export function colorFor(key?: string): string {

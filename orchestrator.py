@@ -67,10 +67,32 @@ Reply with one JSON object and no other text:
 Use a separate task for each part that changes a separate file.
 Write every brief with paths relative to the repository root. Each worker
 starts in its own copy of the repository.
-Add a verify command for each task.
+Verify holds at most 2 shell commands. They run in the repository root after
+the merge. Use the repository's own test entry point and never a runner you
+infer: a plain assert script runs as "python3 test_x.py". Do not add pytest.
+
+Repository files:
+%s
 
 Task:
 %s"""
+
+REPAIR_NOTE = """
+
+The tree already holds the other tasks, merged. Keep that work. Your earlier
+run conflicted with it. Make the smallest edit that finishes your task."""
+
+def repo_listing(repo, limit=40):
+    """File names give the planner enough to pick a test runner."""
+    out = []
+    for p in sorted(Path(repo).rglob("*")):
+        if ".git" in p.parts or ".worktrees" in p.parts or not p.is_file():
+            continue
+        out.append(str(p.relative_to(repo)))
+        if len(out) >= limit:
+            break
+    return "\n".join(out) or "(empty)"
+
 
 def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args],
@@ -205,6 +227,14 @@ class Log:
             return self.db.execute(
                 "SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0]
 
+    def for_job(self, job_id):
+        """Every event of one job, in order."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT event_id,job_id,phase,kind,agent,text,ts FROM events"
+                " WHERE job_id=? ORDER BY event_id", (job_id,)).fetchall()
+        return [dict(zip(self.KEYS, row)) for row in rows]
+
 class Orch:
     """In-memory state plus the event log. One job at a time."""
 
@@ -218,6 +248,8 @@ class Orch:
         self.job_seq = 0
         self.procs = {}
         self.stop_flag = False
+        #Finished snapshots keyed by chat, so each chat keeps its own rails
+        self.by_session = {}
 
     def emit(self, kind, text, agent=-1):
         with self.lock:
@@ -236,16 +268,65 @@ class Orch:
         with self.lock:
             return self.stop_flag
 
-    def state(self):
+    def snapshot(self):
+        return {"phase": self.phase,
+                "job": dict(self.job) if self.job else None,
+                "plan": self.plan,
+                "agents": [dict(a) for a in self.agents],
+                "last_event_id": self.log.last()}
+
+    def state(self, sid=""):
+        """State for one chat. Another chat's job never leaks into it."""
         with self.lock:
-            return {"phase": self.phase, "job": self.job,
-                    "plan": self.plan,
-                    "agents": [dict(a) for a in self.agents],
-                    "last_event_id": self.log.last()}
+            if not sid:
+                return self.snapshot()  # no chat named: the current job
+            live = bool(self.job and self.job.get("running"))
+            if live and self.job and self.job.get("session_id") == sid:
+                return self.snapshot()
+            if sid and sid in self.by_session:
+                return dict(self.by_session[sid])
+            return {"phase": "idle", "job": None, "plan": None,
+                    "agents": [], "last_event_id": self.log.last()}
+
+    def remember(self, job):
+        """Keep the finished snapshot for its chat."""
+        with self.lock:
+            if job.get("session_id"):
+                self.by_session[job["session_id"]] = self.snapshot()
+
+    def transcript(self, sid):
+        """Everything one chat's job said: prompt, planner, each agent."""
+        with self.lock:
+            job = None
+            agents = []
+            if self.job and self.job.get("session_id") == sid:
+                job = dict(self.job)
+                agents = [dict(a) for a in self.agents]
+            elif sid in self.by_session:
+                snap = self.by_session[sid]
+                job = dict(snap.get("job") or {})
+                agents = snap.get("agents") or []
+            if not job:
+                return {"ok": False, "reason": "no job for this chat"}
+        rows = self.log.for_job(job["id"])
+        planner = [r["text"] for r in rows if r["kind"] == "planner"]
+        notes = [r["text"] for r in rows
+                 if r["kind"] in ("info", "error", "validator")]
+        lines = {}
+        for r in rows:
+            if r["kind"] == "agent":
+                lines.setdefault(r["agent"], []).append(r["text"])
+        for a in agents:
+            a["lines"] = lines.get(a["index"], [])
+        return {"ok": True, "job": job, "planner": planner,
+                "notes": notes, "agents": agents,
+                "planner_model": Path(split_cmd(PLAN_CMD)[0]).name,
+                "worker_model": Path(split_cmd(WORK_CMD)[0]).name}
 
     def send(self, body):
         prompt = str(body.get("prompt") or "").strip()
         cwd = str(body.get("cwd") or "")
+        sid = str(body.get("session_id") or "")
         if not prompt:
             return {"ok": False, "reason": "empty prompt"}
         if not is_git(cwd):
@@ -254,9 +335,10 @@ class Orch:
             if self.job and self.job["running"]:
                 return {"ok": False, "reason": "busy"}
             self.job_seq += 1
-            job = {"id": f"j{self.job_seq}", "prompt": prompt,
+            #Event ids never restart, so the job id is unique across reboots
+            job = {"id": f"j{self.log.last() + 1}", "prompt": prompt,
                    "mode": str(body.get("mode") or "smart"),
-                   "cwd": cwd, "running": True}
+                   "cwd": cwd, "session_id": sid, "running": True}
             self.job = job
             self.plan = None
             self.agents = []
@@ -380,6 +462,27 @@ def merge_branch(repo, branch):
         return False, lines[-1] if lines else "merge failed"
     return True, "merged"
 
+def repair_merge(orch, repo, agent, brief):
+    """Re-run one agent on the merged tree, then merge its repair branch.
+
+    A conflict means the tree moved under the agent. One retry on top of the
+    merged tree is cheaper than asking a person to resolve it.
+    """
+    i = agent["index"]
+    path = repo / ".worktrees" / f"agent-{i}-fix"
+    branch = f"lunkagent/agent-{i}-fix"
+    if not prepare_worktree(repo, path, branch):
+        return False, "repair worktree failed"
+    text, code = run_stream(
+        orch, split_cmd(WORK_CMD) + WORK_ARGS + ["-p", brief + REPAIR_NOTE],
+        path, "agent", i, WORK_TIMEOUT)
+    if code != 0:
+        return False, "repair run failed"
+    if not commit_worktree(path, f"{agent['title']} (repair)"):
+        return False, "repair commit failed"
+    return merge_branch(repo, branch)
+
+
 def run_job(orch, job):
     repo = Path(job["cwd"]).resolve()
     try:
@@ -391,7 +494,7 @@ def run_job(orch, job):
             prompt = f"Project note:\n{note}\n\n{prompt}"
         add_excludes(repo)
         out, rc = run_stream(orch, split_cmd(PLAN_CMD) + PLAN_ARGS
-                             + ["-p", PLAN_TEMPLATE % prompt],
+                             + ["-p", PLAN_TEMPLATE % (repo_listing(repo), prompt)],
                              repo, "planner", -1, PLAN_TIMEOUT)
         plan = clean_plan(out if rc == 0 else "", job["prompt"])
         with orch.lock:
@@ -410,7 +513,8 @@ def run_job(orch, job):
             path = repo / ".worktrees" / f"agent-{i}"
             ok = prepare_worktree(repo, path, branch)
             agents.append({"index": i, "status": "running" if ok else "failed",
-                           "model": model, "branch": branch, "log_tail": ""})
+                           "model": model, "branch": branch, "log_tail": "",
+                           "title": task["title"], "brief": task["brief"]})
             if not ok:
                 orch.emit("error", f"worktree failed for agent {i}", i)
         with orch.lock:
@@ -456,6 +560,15 @@ def run_job(orch, job):
                 orch.emit("error", f"no branch {branch}", agent["index"])
                 continue
             ok, why = merge_branch(repo, branch)
+            if not ok and "untracked" not in why:
+                orch.emit("validator", f"repairing agent {agent['index']}",
+                          agent["index"])
+                ok, why = repair_merge(orch, repo, agent,
+                                       tasks[agent["index"]]["brief"])
+                if ok:
+                    orch.emit("validator",
+                              f"repaired and merged agent-{agent['index']}-fix",
+                              agent["index"])
             if ok:
                 orch.emit("validator", f"merged {branch}", agent["index"])
             else:
@@ -465,6 +578,7 @@ def run_job(orch, job):
                           agent["index"])
 
         verify_ok = True
+        fail_reason = ""
         for cmd in plan["verify"]:
             if orch.stopped():
                 return
@@ -481,19 +595,74 @@ def run_job(orch, job):
             orch.emit("validator", f"verify exit {code}: {cmd}")
             if code != 0:
                 verify_ok = False
+                fail_reason = fail_reason or f"verify failed: {cmd}"
 
         ok = verify_ok and bool(agents) and all(
             a["status"] == "done" for a in agents)
+        if not ok and not fail_reason:
+            bad = [a["index"] for a in agents if a["status"] != "done"]
+            fail_reason = f"agent failed: {bad}" if bad else "no tasks"
+        with orch.lock:
+            job["reason"] = "" if ok else fail_reason
         if orch.stopped():
             return
         orch.set_phase("done" if ok else "failed")
         notify(f"lunkagent {job['id']}: {orch.phase}")
     except Exception as exc:  #Keep the service up on any job fault
         orch.emit("error", f"job failed: {exc}")
+        with orch.lock:
+            job["reason"] = f"job failed: {exc}"
         orch.set_phase("failed")
     finally:
         with orch.lock:
             job["running"] = False
+        orch.remember(job)
+
+def vault_file(rel):
+    """Resolve a vault path and refuse anything outside the vault."""
+    root = Path(VAULT).expanduser().resolve() if VAULT else None
+    if not root or not root.is_dir():
+        return None, "no vault configured"
+    p = (root / str(rel)).resolve()
+    if p != root and root not in p.parents:
+        return None, "outside the vault"
+    return p, ""
+
+
+def vault_tree():
+    root = Path(VAULT).expanduser().resolve() if VAULT else None
+    if not root or not root.is_dir():
+        return {"ok": False, "reason": "no vault configured"}
+    skip = {".obsidian", ".git", ".trash"}
+    files = []
+    for p in root.rglob("*.md"):
+        if skip & set(p.relative_to(root).parts):
+            continue
+        files.append(str(p.relative_to(root)))
+        if len(files) >= 500:
+            break
+    return {"ok": True, "root": str(root), "files": sorted(files)}
+
+
+def usage():
+    """Token totals per provider, summed from the WebUI session list."""
+    try:
+        with urlopen(WEBUI_BASE + "/api/sessions?limit=500&include_archived=1",
+                     timeout=20) as res:
+            rows = json.loads(res.read() or b"{}").get("sessions", [])
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "reason": str(exc)[:120]}
+    agg = {}
+    for r in rows:
+        name = r.get("model_provider") or "unknown"
+        a = agg.setdefault(name, {"provider": name, "input": 0,
+                                  "output": 0, "chats": 0})
+        a["input"] += int(r.get("input_tokens") or 0)
+        a["output"] += int(r.get("output_tokens") or 0)
+        a["chats"] += 1
+    return {"ok": True, "providers": sorted(
+        agg.values(), key=lambda x: -(x["input"] + x["output"]))}
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
@@ -528,7 +697,25 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/webui/"):
             return self.proxy("GET", url.path[6:] + (f"?{url.query}" if url.query else ""))
         if url.path == "/api/v1/state":
-            return self.send_json(ORCH.state())
+            sid = parse_qs(url.query).get("session_id", [""])[0]
+            return self.send_json(ORCH.state(sid))
+        if url.path == "/api/v1/job":
+            sid = parse_qs(url.query).get("session_id", [""])[0]
+            return self.send_json(ORCH.transcript(sid))
+        if url.path == "/api/v1/usage":
+            return self.send_json(usage())
+        if url.path == "/api/v1/vault":
+            return self.send_json(vault_tree())
+        if url.path == "/api/v1/vault/file":
+            rel = parse_qs(url.query).get("path", [""])[0]
+            p, err = vault_file(rel)
+            if err:
+                return self.send_json({"ok": False, "reason": err},
+                                      400 if err == "outside the vault" else 404)
+            if p is None or not p.is_file():
+                return self.send_json({"ok": False, "reason": "not a file"}, 404)
+            return self.send_json({"ok": True, "path": rel,
+                                   "text": p.read_text(errors="replace")})
         if url.path == "/api/v1/stream":
             try:
                 after = int(parse_qs(url.query).get("after_event_id", ["0"])[0])
@@ -570,6 +757,13 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
         if path == "/api/v1/chat/send":
             return self.send_json(ORCH.send(body))
+        if path == "/api/v1/vault/file":
+            p, err = vault_file(body.get("path") or "")
+            if err or p is None:
+                return self.send_json({"ok": False, "reason": err or "bad path"}, 400)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(str(body.get("text") or ""))
+            return self.send_json({"ok": True})
         if path == "/api/v1/stop":
             return self.send_json(ORCH.stop())
         self.send_json({"ok": False, "reason": "not found"}, 404)

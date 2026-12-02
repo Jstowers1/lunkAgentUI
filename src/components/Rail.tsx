@@ -1,15 +1,23 @@
-import { colorFor, type OrchState } from "../api";
+import { colorFor, type Agent, type OrchState, type Transcript } from "../api";
 
 type Side = "planner" | "coder";
+
 type Props = {
   side: Side;
   state: OrchState | null;
-  wide: boolean;
-  onToggle: () => void;
-  onExpand: () => void;
+  transcript: Transcript | null;
+  onClose: () => void;
+  onOpenAgent: (index: number) => void;
+  onMaximize: () => void;
 };
 
-function plannerStatus(s: OrchState | null): string {
+const CUTE = ["🛠️", "🧩", "🔮", "🚀", "🍀", "🐝", "🧠", "⚙️", "🦊", "🌱"];
+
+export function cuteFor(index: number): string {
+  return CUTE[index % CUTE.length];
+}
+
+export function plannerStatus(s: OrchState | null): string {
   if (!s) return "not_started";
   if (s.phase === "orchestrator") return "running";
   if (!s.plan) return "not_started";
@@ -18,7 +26,7 @@ function plannerStatus(s: OrchState | null): string {
   return "running";
 }
 
-function coderStatus(s: OrchState | null): string {
+export function coderStatus(s: OrchState | null): string {
   const agents = s?.agents || [];
   if (!agents.length) return s?.phase === "failed" ? "failed" : "not_started";
   if (agents.some((a) => a.status === "failed")) return "failed";
@@ -31,170 +39,176 @@ function Dot({ color, pulse }: { color: string; pulse?: boolean }) {
   return (
     <span
       className={"h-2.5 w-2.5 shrink-0 rounded-full " + (pulse ? "pulse" : "")}
-      style={{ background: color }}
+      style={{ background: color, boxShadow: `0 0 10px ${color}` }}
     />
   );
 }
 
-function Row({
-  dot,
+/** Status light sits above the panel title, as asked.*/
+function PanelHead({
+  status,
   title,
   note,
-  pulse,
+  onClose,
+  onMaximize,
 }: {
-  dot: string;
+  status: string;
   title: string;
   note?: string;
-  pulse?: boolean;
+  onClose: () => void;
+  onMaximize: () => void;
 }) {
   return (
-    <div className="flex gap-2 rounded-md border border-line/60 bg-panel/60 px-2 py-1.5">
-      <Dot color={dot} pulse={pulse} />
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-[12px] text-fg" title={title}>
-          {title}
-        </p>
-        {note && <p className="truncate text-[11px] text-mute">{note}</p>}
+    <div className="shrink-0 border-b border-white/10 px-3 pb-2 pt-3">
+      <div className="flex items-center justify-between">
+        <Dot color={colorFor(status)} pulse={status === "running"} />
+        <div className="flex items-center gap-1">
+          <button
+            onClick={onMaximize}
+            title="Open in the main pane"
+            className="rounded-md p-1 text-mute hover:bg-white/10 hover:text-fg"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
+              strokeWidth="2" strokeLinecap="round">
+              <path d="M4 9V4h5M20 15v5h-5M15 4h5v5M9 20H4v-5" />
+            </svg>
+          </button>
+          <button
+            onClick={onClose}
+            title="Close"
+            className="rounded-md p-1 text-mute hover:bg-white/10 hover:text-fg"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
+              strokeWidth="2" strokeLinecap="round">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
+        </div>
       </div>
+      <h2 className="mt-1.5 text-[12px] font-bold uppercase tracking-[0.18em] text-fg">
+        {title}
+      </h2>
+      {note && <p className="text-[11px] text-mute">{note}</p>}
     </div>
   );
 }
 
-function Chevron({ dir }: { dir: "left" | "right" }) {
+function Section({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d={dir === "left" ? "M15 6l-6 6 6 6" : "M9 6l6 6-6 6"} strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
+    <div className="mt-3">
+      <p className="mb-1 text-[10px] uppercase tracking-[0.16em] text-mute/80">{label}</p>
+      {children}
+    </div>
   );
 }
 
-export default function Rail({ side, state, wide, onToggle, onExpand }: Props) {
-  const label = side === "planner" ? "Planner" : "Coder";
-  const status = side === "planner" ? plannerStatus(state) : coderStatus(state);
+function AgentCard({ agent, onClick }: { agent: Agent; onClick: () => void }) {
+  return (
+    <button
+      onClick={onClick}
+      data-agent={agent.index}
+      className="group w-full rounded-xl border border-white/10 bg-white/[0.04] p-2.5 text-left transition-colors hover:border-accent/50 hover:bg-white/[0.08]"
+    >
+      <div className="flex items-start gap-2">
+        <span className="text-base leading-none">{cuteFor(agent.index)}</span>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[12px] font-semibold text-fg" title={agent.title}>
+            {agent.title || `Agent ${agent.index + 1}`}
+          </p>
+          <p className="truncate text-[10px] text-mute">{agent.branch}</p>
+        </div>
+        <Dot color={colorFor(agent.status)} pulse={agent.status === "running"} />
+      </div>
+      <div className="mt-2 flex items-center gap-2 text-[10px] text-mute">
+        <span className="rounded-full bg-white/10 px-1.5 py-0.5 uppercase tracking-wide">
+          {agent.status}
+        </span>
+        <span className="truncate">model {agent.model}</span>
+      </div>
+    </button>
+  );
+}
+
+export default function Rail({ side, state, transcript, onClose, onOpenAgent, onMaximize }: Props) {
   const agents = state?.agents || [];
   const plan = state?.plan;
-
-  if (!wide) {
-    return (
-      <aside className="flex w-[46px] shrink-0 flex-col items-center gap-3 border-line bg-panel/40 py-3 md:border-x">
-        <Dot color={colorFor(status)} pulse={status === "running"} />
-        <button
-          onClick={onToggle}
-          className="rounded p-1 text-mute hover:bg-raise hover:text-fg"
-          title={`Open ${label}`}
-        >
-          <Chevron dir={side === "planner" ? "right" : "left"} />
-        </button>
-        <div className="flex flex-1 items-center justify-center">
-          <span className="rail-letters text-mute">{label}</span>
-        </div>
-        {side === "coder" && agents.length > 0 && (
-          <span className="text-[10px] text-mute">{agents.length}</span>
-        )}
-        <button
-          onClick={onExpand}
-          className="rounded p-1 text-mute hover:bg-raise hover:text-fg"
-          title={`Show ${label} in the main pane`}
-        >
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M4 9V4h5M20 15v5h-5M15 4h5v5M9 20H4v-5" strokeLinecap="round" />
-          </svg>
-        </button>
-      </aside>
-    );
-  }
+  const active = agents.filter((a) => a.status === "running").length;
 
   return (
-    <aside className="flex w-[300px] shrink-0 flex-col border-line bg-panel/40 md:border-x">
-      <div className="flex items-center gap-2 border-b border-line px-3 py-2">
-        <Dot color={colorFor(status)} pulse={status === "running"} />
-        <span className="text-[12px] font-semibold uppercase tracking-wide text-fg">{label}</span>
-        <button
-          onClick={onToggle}
-          className="ml-auto rounded p-1 text-mute hover:bg-raise hover:text-fg"
-          title={`Collapse ${label}`}
-        >
-          <Chevron dir={side === "planner" ? "left" : "right"} />
-        </button>
-      </div>
-
-      <div className="scroll-thin flex-1 space-y-2 overflow-y-auto p-2">
-        {side === "planner" && (
-          <>
-            <p className="px-1 text-[11px] uppercase tracking-wide text-mute">Plan</p>
-            {plan ? (
-              <>
-                <p className="rounded-md border border-line/60 bg-panel/60 px-2 py-1.5 text-[12px] leading-snug text-fg">
-                  {plan.summary || "No summary"}
-                </p>
-                {plan.tasks.map((t, i) => {
-                  const agent = agents[i];
-                  return (
-                    <Row
-                      key={i}
-                      dot={colorFor(agent ? agent.status : "not_started")}
-                      pulse={agent?.status === "running"}
-                      title={`${i + 1}. ${t.title}`}
-                      note={t.brief}
-                    />
-                  );
-                })}
-                {(plan.verify || []).length > 0 && (
-                  <div className="space-y-1 px-1 pt-1">
-                    <p className="text-[11px] uppercase tracking-wide text-mute">Verify</p>
-                    {(plan.verify || []).map((v, i) => (
-                      <p key={i} className="truncate text-[11px] text-mute">
-                        $ {v}
-                      </p>
-                    ))}
-                  </div>
-                )}
-              </>
-            ) : (
-              <p className="px-1 text-[12px] text-mute">
-                Waiting for a prompt. Send one with Smart on.
+    <aside className="glass flex h-full w-[320px] shrink-0 flex-col overflow-hidden border-y-0">
+      {side === "planner" ? (
+        <>
+          <PanelHead
+            status={plannerStatus(state)}
+            title="Planner"
+            note={transcript?.planner_model || "agy"}
+            onClose={onClose}
+            onMaximize={onMaximize}
+          />
+          <div className="scroll-thin flex-1 space-y-1 overflow-y-auto px-3 pb-4">
+            <Section label="Sent by Hermes">
+              <p className="whitespace-pre-wrap rounded-lg bg-black/25 p-2 text-[11px] leading-snug text-fg/80">
+                {transcript?.job?.prompt || "Nothing sent yet."}
               </p>
+            </Section>
+            <Section label={`${transcript?.planner_model || "agy"} output`}>
+              <pre className="scroll-thin max-h-72 overflow-auto whitespace-pre-wrap rounded-lg bg-black/25 p-2 text-[11px] leading-snug text-fg/70">
+                {(transcript?.planner || []).join("\n") || "No output yet."}
+              </pre>
+            </Section>
+            {plan && (
+              <Section label="Tasks">
+                <div className="space-y-1.5">
+                  {plan.tasks.map((t, i) => {
+                    const a = agents[i];
+                    return (
+                      <div key={i} className="flex gap-2 rounded-lg bg-white/[0.04] px-2 py-1.5">
+                        <Dot
+                          color={colorFor(a ? a.status : "not_started")}
+                          pulse={a?.status === "running"}
+                        />
+                        <div className="min-w-0">
+                          <p className="truncate text-[11px] text-fg">{t.title}</p>
+                          <p className="line-clamp-2 text-[10px] text-mute">{t.brief}</p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </Section>
             )}
-          </>
-        )}
-
-        {side === "coder" && (
-          <>
-            <div className="flex items-baseline justify-between px-1">
-              <p className="text-[11px] uppercase tracking-wide text-mute">Agents</p>
-              <span className="text-[11px] text-fg">{agents.length}</span>
-            </div>
+            {(plan?.verify || []).length > 0 && (
+              <Section label="Verify">
+                {(plan?.verify || []).map((v, i) => (
+                  <p key={i} className="truncate text-[10px] text-mute">
+                    $ {v}
+                  </p>
+                ))}
+              </Section>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <PanelHead
+            status={coderStatus(state)}
+            title="Coders"
+            note={`${agents.length} agent${agents.length === 1 ? "" : "s"}, ${active} active`}
+            onClose={onClose}
+            onMaximize={onMaximize}
+          />
+          <div className="scroll-thin flex-1 space-y-2 overflow-y-auto px-3 pb-4 pt-3">
             {agents.length === 0 && (
-              <p className="px-1 text-[12px] text-mute">No worker started yet.</p>
+              <p className="text-[12px] text-mute">
+                No worker started. Send a prompt with Smart on.
+              </p>
             )}
             {agents.map((a) => (
-              <div
-                key={a.index}
-                className="rounded-md border border-line/60 bg-panel/60 px-2 py-1.5"
-              >
-                <div className="flex items-center gap-2">
-                  <Dot color={colorFor(a.status)} pulse={a.status === "running"} />
-                  <span className="text-[12px] text-fg">Agent {a.index + 1}</span>
-                  <span className="ml-auto text-[10px] uppercase text-mute">{a.status}</span>
-                </div>
-                <p className="mt-1 truncate text-[11px] text-mute" title={a.branch}>
-                  {a.branch}
-                </p>
-                {a.log_tail && (
-                  <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-mute/80">
-                    {a.log_tail}
-                  </p>
-                )}
-              </div>
+              <AgentCard key={a.index} agent={a} onClick={() => onOpenAgent(a.index)} />
             ))}
-            {agents.length > 0 && (
-              <p className="px-1 pt-1 text-[11px] text-mute">
-                {agents[0].model || "model"} workers
-              </p>
-            )}
-          </>
-        )}
-      </div>
+          </div>
+        </>
+      )}
     </aside>
   );
 }

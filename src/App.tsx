@@ -10,16 +10,25 @@ import {
   type Config,
   type Msg,
   type OrchState,
+  type SessionRow,
+  type Transcript,
+  type Usage,
 } from "./api";
 import Chat from "./components/Chat";
 import Header from "./components/Header";
-import PhaseBar from "./components/PhaseBar";
 import Rail from "./components/Rail";
+import Settings from "./components/Settings";
 import Setup from "./components/Setup";
+import { AgentView, PlannerView, VaultView } from "./components/Views";
 
 const SESSION_KEY = "lunkagent.session";
 
-/** Opens a URL in the system browser. Falls back when not under Tauri.*/
+type View =
+  | { kind: "chat" }
+  | { kind: "planner" }
+  | { kind: "agent"; index: number }
+  | { kind: "vault" };
+
 async function openExternal(url: string) {
   try {
     const { openUrl } = await import("@tauri-apps/plugin-opener");
@@ -31,27 +40,32 @@ async function openExternal(url: string) {
 
 export default function App() {
   const [cfg, setCfg] = useState<Config>(() => configFromUrl() || loadConfig());
-  const [state, setState] = useState<OrchState | null>(null);
+  const [sessions, setSessions] = useState<SessionRow[]>([]);
+  const [sessionId, setSessionId] = useState(
+    () => localStorage.getItem(SESSION_KEY) || "",
+  );
   const [messages, setMessages] = useState<Msg[]>([]);
   const [streaming, setStreaming] = useState("");
   const [busy, setBusy] = useState(false);
   const [smart, setSmartState] = useState(smartOn);
   const [model, setModel] = useState("");
   const [error, setError] = useState("");
-  const [sessionId, setSessionId] = useState(
-    () => localStorage.getItem(SESSION_KEY) || "",
-  );
-  const [plannerWide, setPlannerWide] = useState(true);
-  const [coderWide, setCoderWide] = useState(true);
-  const [centerRail, setCenterRail] = useState<"planner" | "coder" | null>(null);
-  const [drawer, setDrawer] = useState<"planner" | "coder" | null>(null);
+  const [state, setState] = useState<OrchState | null>(null);
+  const [transcript, setTranscript] = useState<Transcript | null>(null);
+  const [usage, setUsage] = useState<Usage | null>(null);
+  const [rail, setRail] = useState<"planner" | "coder" | null>(null);
+  const [view, setView] = useState<View>({ kind: "chat" });
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [narrow, setNarrow] = useState(
-    () => typeof window !== "undefined" && window.innerWidth < 768,
+    () => typeof window !== "undefined" && window.innerWidth < 900,
   );
   const esRef = useRef<EventSource | null>(null);
+  const streamIdRef = useRef("");
+  const prevPhase = useRef("");
+  const seenEvent = useRef(-1);
 
   useEffect(() => {
-    const onResize = () => setNarrow(window.innerWidth < 768);
+    const onResize = () => setNarrow(window.innerWidth < 900);
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -61,15 +75,24 @@ export default function App() {
     [state],
   );
 
-  /*Poll the pipeline. One second while it works, five when idle.*/
-  useEffect(() => {
+  const refreshSessions = useCallback(async () => {
     if (!cfg.server) return;
+    try {
+      const list = await webui.sessions(cfg.server);
+      setSessions(list.sessions || []);
+    } catch {
+      /* an offline server keeps the old list */
+    }
+  }, [cfg.server]);
+
+  /*Poll the pipeline for the open chat only.*/
+  useEffect(() => {
+    if (!cfg.server || !sessionId) return;
     let alive = true;
     let timer: number | undefined;
-
     const tick = async () => {
       try {
-        const next = await orchApi.state(cfg.server);
+        const next = await orchApi.state(cfg.server, sessionId);
         if (!alive) return;
         setState(next);
         const active = ["orchestrator", "worker", "validator"].includes(next.phase);
@@ -83,31 +106,45 @@ export default function App() {
       alive = false;
       if (timer) window.clearTimeout(timer);
     };
+  }, [cfg.server, sessionId]);
+
+  /*Usage is cheap and slow changing.*/
+  useEffect(() => {
+    if (!cfg.server) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const next = await orchApi.usage(cfg.server);
+        if (alive) setUsage(next);
+      } catch {
+        /* keep the last numbers */
+      }
+    };
+    load();
+    const id = window.setInterval(load, 60000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
   }, [cfg.server]);
 
-  /*Load the saved session, or the newest one, or a fresh one.*/
+  /*Load the open chat: messages, then the session list.*/
   useEffect(() => {
     if (!cfg.server) return;
     let alive = true;
     (async () => {
       try {
-        const list = await webui.sessions(cfg.server);
-        const rows = list.sessions || [];
-        //Trust the saved session; only pick or make one when it is gone
-        let id = sessionId || rows[0]?.session_id || "";
-        if (!id) id = (await webui.create(cfg.server, cfg.cwd)).session_id;
-        let detail;
-        try {
-          detail = await webui.session(cfg.server, id);
-        } catch {
-          id = rows[0]?.session_id || (await webui.create(cfg.server, cfg.cwd)).session_id;
-          detail = await webui.session(cfg.server, id);
+        let id = sessionId;
+        if (!id) {
+          id = (await webui.create(cfg.server, cfg.cwd)).session_id;
         }
-        if (!alive || !id) return;
+        const detail = await webui.session(cfg.server, id);
+        if (!alive) return;
         setSessionId(id);
         localStorage.setItem(SESSION_KEY, id);
         if (detail.session?.model) setModel(detail.session.model);
         setMessages(normalize(detail.session?.messages || []));
+        void refreshSessions();
       } catch (e) {
         if (alive) setError(String(e));
       }
@@ -115,35 +152,79 @@ export default function App() {
     return () => {
       alive = false;
     };
-    //A new server means a new session list
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cfg.server]);
+  }, [cfg.server, sessionId, cfg.cwd, refreshSessions]);
+
+  /*Fetch the full job transcript when a rail or a detail view is open.*/
+  useEffect(() => {
+    if (!cfg.server || !sessionId) return;
+    const open = rail !== null || view.kind !== "chat";
+    if (!open) return;
+    const stamp = state?.last_event_id ?? 0;
+    if (stamp === seenEvent.current) return;
+    seenEvent.current = stamp;
+    orchApi
+      .job(cfg.server, sessionId)
+      .then(setTranscript)
+      .catch(() => {
+        /* no job for this chat yet */
+      });
+  }, [cfg.server, sessionId, rail, view.kind, state?.last_event_id]);
+
+  /*A finished smart run leaves a short report in the chat.*/
+  useEffect(() => {
+    if (!state) return;
+    const prev = prevPhase.current;
+    prevPhase.current = state.phase;
+    const finished = state.phase === "done" || state.phase === "failed";
+    const wasRunning = ["orchestrator", "worker", "validator"].includes(prev);
+    if (!finished || !wasRunning) return;
+    const plan = state.plan;
+    const parts = [
+      `Smart run ${state.phase}.${state.job?.reason ? " " + state.job.reason : ""}`,
+      plan?.summary ? plan.summary : "",
+      ...state.agents.map(
+        (a) => `- ${a.title || `agent ${a.index + 1}`}: ${a.status}`,
+      ),
+    ].filter(Boolean);
+    setMessages((m) => [...m, { role: "assistant", content: parts.join("\n") }]);
+    void refreshSessions();
+  }, [state, refreshSessions]);
 
   const send = useCallback(
-    async (text: string) => {
-      if (!cfg.server) return;
+    async (text: string): Promise<boolean> => {
+      if (!cfg.server) return false;
       setError("");
-      setMessages((m) => [...m, { role: "user", content: text }]);
+      const cwd = state?.job?.cwd || cfg.cwd;
 
       if (smart) {
-        //The pipeline reports progress through the rails, not the chat
         try {
-          const res = await orchApi.send(cfg.server, text, cfg.cwd);
-          if (!res.ok) setError(res.reason || "the pipeline is busy");
+          const res = await orchApi.send(cfg.server, {
+            prompt: text,
+            cwd,
+            session_id: sessionId,
+          });
+          if (!res.ok) {
+            setError(res.reason || "the pipeline is busy");
+            return false;
+          }
+          setMessages((m) => [...m, { role: "user", content: text }]);
+          return true;
         } catch (e) {
           setError(String(e));
+          return false;
         }
-        return;
       }
 
       setBusy(true);
       setStreaming("");
+      setMessages((m) => [...m, { role: "user", content: text }]);
       try {
         const started = await webui.start(cfg.server, {
           session_id: sessionId,
           message: text,
-          workspace: cfg.cwd || undefined,
+          workspace: cwd || undefined,
         });
+        streamIdRef.current = started.stream_id;
         if (started.effective_model) setModel(started.effective_model);
         const es = new EventSource(webui.streamUrl(cfg.server, started.stream_id));
         esRef.current = es;
@@ -169,6 +250,7 @@ export default function App() {
           } catch {
             if (answer) setMessages((m) => [...m, { role: "assistant", content: answer }]);
           }
+          void refreshSessions();
         };
 
         es.addEventListener("done", finish);
@@ -182,18 +264,25 @@ export default function App() {
           void finish();
         });
         es.onerror = () => void finish();
+        return true;
       } catch (e) {
         setBusy(false);
         setError(String(e));
+        return false;
       }
     },
-    [cfg, smart, sessionId],
+    [cfg, smart, sessionId, state, refreshSessions],
   );
 
   const stop = useCallback(async () => {
     esRef.current?.close();
     esRef.current = null;
     if (cfg.server) {
+      if (streamIdRef.current) {
+        //Tell the server too, or it keeps generating into nothing
+        void webui.cancel(cfg.server, streamIdRef.current).catch(() => {});
+        streamIdRef.current = "";
+      }
       try {
         await orchApi.stop(cfg.server);
       } catch {
@@ -204,19 +293,30 @@ export default function App() {
     setStreaming("");
   }, [cfg]);
 
-  const cwd = state?.job?.cwd || cfg.cwd;
+  const pickSession = useCallback((id: string) => {
+    esRef.current?.close();
+    esRef.current = null;
+    prevPhase.current = "";
+    seenEvent.current = -1;
+    setSessionId(id);
+    localStorage.setItem(SESSION_KEY, id);
+    setStreaming("");
+    setBusy(false);
+    setState(null);
+    setTranscript(null);
+    setView({ kind: "chat" });
+  }, []);
 
-  const pipelineLines = useMemo(() => {
-    if (!state || state.phase === "idle") return [] as string[];
-    const out: string[] = [];
-    if (state.phase === "orchestrator") out.push("Thinking with AGY");
-    if (state.plan) out.push("Here is the plan");
-    if (state.agents.length) out.push(`Sending ${state.agents.length} agents`);
-    if (state.phase === "validator") out.push("Validating and merging");
-    if (state.phase === "done") out.push("Done");
-    if (state.phase === "failed") out.push("Failed, check the coder rail");
-    return out;
-  }, [state]);
+  const newChat = useCallback(async () => {
+    if (!cfg.server) return;
+    try {
+      const made = await webui.create(cfg.server, cfg.cwd);
+      pickSession(made.session_id);
+      void refreshSessions();
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [cfg, pickSession, refreshSessions]);
 
   if (!cfg.server) {
     return (
@@ -230,60 +330,48 @@ export default function App() {
     );
   }
 
-  const rail = (side: "planner" | "coder", wide: boolean, toggle: () => void) => (
+  const title =
+    sessions.find((s) => s.session_id === sessionId)?.title || "New chat";
+  const agent =
+    view.kind === "agent" ? (state?.agents || []).find((a) => a.index === view.index) || null : null;
+
+  const railEl = rail && (
     <Rail
-      side={side}
+      side={rail}
       state={state}
-      wide={wide}
-      onToggle={toggle}
-      onExpand={() => {
-        setCenterRail(side);
-        setDrawer(null);
-      }}
+      transcript={transcript}
+      onClose={() => setRail(null)}
+      onOpenAgent={(index) => setView({ kind: "agent", index })}
+      onMaximize={() => setView(rail === "planner" ? { kind: "planner" } : { kind: "chat" })}
     />
   );
 
   return (
     <div className="flex h-full flex-col">
       <Header
-        cfg={cfg}
-        state={state}
-        compact={narrow}
-        onCwd={(next) => {
-          const nextCfg = { ...cfg, cwd: next };
-          saveConfig(nextCfg);
-          setCfg(nextCfg);
+        phase={state?.phase || "idle"}
+        title={title}
+        sessions={sessions}
+        sessionId={sessionId}
+        cwd={state?.job?.cwd || cfg.cwd}
+        usage={usage}
+        limits={cfg.limits || {}}
+        onPickSession={pickSession}
+        onNewChat={() => void newChat()}
+        onRail={(side) => {
+          setRail((r) => (r === side ? null : side));
+          setView({ kind: "chat" });
         }}
+        onVault={() => setView({ kind: "vault" })}
+        onSettings={() => setSettingsOpen(true)}
         onOpenWebui={() => void openExternal(`${cfg.server}/webui/`)}
-        onToggle={(side) => {
-          if (narrow) setDrawer((d) => (d === side ? null : side));
-          else if (side === "planner") setPlannerWide((v) => !v);
-          else setCoderWide((v) => !v);
-        }}
       />
 
       <div className="relative flex min-h-0 flex-1">
-        {!narrow && rail("planner", plannerWide, () => setPlannerWide((v) => !v))}
-        <main className="flex min-w-0 flex-1 flex-col">
-          <PhaseBar state={state} />
-          {centerRail ? (
-            <div className="flex min-h-0 flex-1 flex-col">
-              <div className="flex items-center gap-3 border-b border-line px-3 py-1.5">
-                <button
-                  onClick={() => setCenterRail(null)}
-                  className="rounded px-2 py-0.5 text-[12px] text-accent hover:bg-raise"
-                >
-                  ‹ Back
-                </button>
-                <span className="text-[12px] uppercase tracking-wide text-mute">
-                  {centerRail}
-                </span>
-              </div>
-              <div className="flex min-h-0 flex-1">
-                {rail(centerRail, true, () => setCenterRail(null))}
-              </div>
-            </div>
-          ) : (
+        {!narrow && railEl}
+
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {view.kind === "chat" && (
             <Chat
               messages={messages}
               streaming={streaming}
@@ -293,26 +381,46 @@ export default function App() {
                 setSmart(on);
                 setSmartState(on);
               }}
-              onSend={(t) => void send(t)}
+              onSend={send}
               onStop={() => void stop()}
               model={model}
-              cwd={cwd}
+              cwd={state?.job?.cwd || cfg.cwd}
               error={error}
-              lines={pipelineLines}
             />
           )}
+          {view.kind === "planner" && (
+            <PlannerView transcript={transcript} onBack={() => setView({ kind: "chat" })} />
+          )}
+          {view.kind === "agent" && (
+            <AgentView
+              agent={agent}
+              transcript={transcript}
+              onBack={() => setView({ kind: "chat" })}
+            />
+          )}
+          {view.kind === "vault" && (
+            <VaultView server={cfg.server} onBack={() => setView({ kind: "chat" })} />
+          )}
         </main>
-        {!narrow && rail("coder", coderWide, () => setCoderWide((v) => !v))}
 
-        {narrow && drawer && (
-          <div className="absolute inset-0 z-20 flex bg-black/60">
-            <div className="max-h-full overflow-y-auto">
-              {rail(drawer, true, () => setDrawer(null))}
-            </div>
-            <div className="flex-1" onClick={() => setDrawer(null)} />
+        {railEl && narrow && (
+          <div className="absolute inset-0 z-20 flex bg-black/60 backdrop-blur-sm">
+            <div className="h-full max-w-[85vw]">{railEl}</div>
+            <div className="flex-1" onClick={() => setRail(null)} />
           </div>
         )}
       </div>
+
+      {settingsOpen && (
+        <Settings
+          cfg={cfg}
+          onClose={() => setSettingsOpen(false)}
+          onSave={(next) => {
+            saveConfig(next);
+            setCfg(next);
+          }}
+        />
+      )}
     </div>
   );
 }

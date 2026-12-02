@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -144,8 +145,56 @@ def duplicate_case():
     print("duplicate untracked ok")
 
 
+def repair_case():
+    """A branch that conflicts is re-run on the merged tree and lands"""
+    import orchestrator as svc
+
+    class Echo:
+        """Stands in for the orchestrator: repair only emits and polls"""
+
+        lock = threading.RLock()
+        procs = {}
+
+        def emit(self, *a):
+            pass
+
+        def stopped(self):
+            return False
+
+    repo = make_repo()
+    (repo / "c.txt").write_text("base\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "c")
+    git(repo, "checkout", "-q", "-b", "lunkagent/agent-0")
+    (repo / "c.txt").write_text("agent\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "agent")
+    git(repo, "checkout", "-q", "main")
+    (repo / "c.txt").write_text("main\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "main")
+
+    fixer = Path(repo).parent / "fix.sh"
+    fixer.write_text("#!/bin/sh\nprintf 'merged\\n' > c.txt\n")
+    fixer.chmod(0o755)
+    old = (svc.WORK_CMD, list(svc.WORK_ARGS))
+    svc.WORK_CMD, svc.WORK_ARGS = str(fixer), []
+    try:
+        ok, why = svc.merge_branch(repo, "lunkagent/agent-0")
+        assert not ok, "the conflict should fail the first merge"
+        ok, why = svc.repair_merge(Echo(), repo,
+                                   {"index": 0, "title": "t"}, "fix c.txt")
+        assert ok, why
+    finally:
+        svc.WORK_CMD, svc.WORK_ARGS = old
+    assert (repo / "c.txt").read_text().strip() == "merged", "repair did not land"
+    shutil.rmtree(repo, ignore_errors=True)
+    print("conflict repair ok")
+
+
 def run():
     duplicate_case()
+    repair_case()
     bin_dir = Path(tempfile.mkdtemp(prefix="orch-bin-"))
     db = Path(tempfile.mkdtemp(prefix="orch-db-")) / "events.db"
     repo = make_repo()
@@ -187,7 +236,8 @@ def run():
         assert read_stream(base, after=10**9, want=1, limit=1.0) == []
 
         res = post(base + "/api/v1/chat/send",
-                   {"prompt": "make two files", "mode": "smart", "cwd": str(repo)})
+                   {"prompt": "make two files", "mode": "smart",
+                    "cwd": str(repo), "session_id": "chatA"})
         assert res.get("ok") is True, res
         job_id = res["job_id"]
 
@@ -226,6 +276,19 @@ def run():
         for want_phase in ("orchestrator", "worker", "validator"):
             assert want_phase in phases, f"no {want_phase} event"
         assert state["last_event_id"] == max(ids), "last_event_id is stale"
+
+        #A chat only sees its own job; a chat with no job stays idle
+        mine = get(base + "/api/v1/state?session_id=chatA")
+        assert mine["phase"] == "done" and len(mine["agents"]) == 2, mine
+        other = get(base + "/api/v1/state?session_id=chatB")
+        assert other["phase"] == "idle" and other["agents"] == [], other
+
+        #The transcript carries the prompt, the planner output and each agent
+        tr = get(base + "/api/v1/job?session_id=chatA")
+        assert tr["ok"] and tr["job"]["prompt"] == "make two files", tr
+        assert tr["planner"], "no planner output"
+        assert tr["agents"][0]["title"], "agent has no title"
+        assert tr["agents"][0]["lines"], "agent has no log"
 
         #A cursor in the middle replays only the tail
         tail = read_stream(base, after=ids[len(ids) // 2], want=1, limit=3.0)

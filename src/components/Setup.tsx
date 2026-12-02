@@ -10,7 +10,7 @@ export default function Setup({ cfg, onSave }: Props) {
   function submit() {
     const base = trimBase(server);
     if (!base) return;
-    onSave({ server: base, cwd: cwd.trim() });
+    onSave({ server: base, cwd: cwd.trim(), limits: cfg.limits || {} });
   }
 
   return (
@@ -60,7 +60,7 @@ export default function Setup({ cfg, onSave }: Props) {
         </button>
         {cfg.server && (
           <button
-            onClick={() => onSave({ server: "", cwd: cfg.cwd })}
+            onClick={() => onSave({ server: "", cwd: cfg.cwd, limits: cfg.limits || {} })}
             className="mt-2 w-full rounded-lg py-2 text-[12px] text-mute hover:text-fg"
           >
             Forget this server

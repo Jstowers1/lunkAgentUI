@@ -49,6 +49,7 @@ if [ ! -s "$ENVFILE" ]; then
     read -rsp "DeepRelay API key: " KEY; echo
   fi
   printf 'DEEPRELAY_API_KEY=%s\n' "$KEY" > "$ENVFILE"
+  printf 'ORCH_VAULT=%s\n' "${OBSIDIAN_VAULT_PATH:-$HOME/Documents/Obsidian Vault}" >> "$ENVFILE"
   chmod 600 "$ENVFILE"
   echo "saved to $ENVFILE"
 else

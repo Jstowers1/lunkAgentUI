@@ -131,16 +131,32 @@ def main() -> None:
         cdp.js("localStorage.setItem('lunkagent.session', %s)" % json.dumps(sid))
         cdp.call("Page.navigate", url=url)
 
-        body = cdp.until("document.body && document.body.innerText.includes('PLANNER')"
+        body = cdp.until("document.body && document.body.innerText.length > 0"
                          " && document.body.innerText")
-        assert "CODER" in body, body[:400]
-        assert "Hermes" in body, body[:400]
-        print("shell ok: header, rails, phase bar")
+        assert "New chat" in body or "IDLE" in body, body[:400]
+        #The sidebars are gone until the menu asks for them
+        assert not cdp.js("!!document.querySelector('aside')"), "a sidebar is open by default"
+        assert cdp.js("!!document.querySelector('button[title=\"Menu\"]')"), "no menu"
+        assert cdp.js("!!document.querySelector('button[title=\"API usage\"]')"), "no robot"
+        print("shell ok: header, menu, robot, no sidebars")
+
+        #The menu opens the rails
+        cdp.js("document.querySelector('button[title=\"Menu\"]').click()")
+        cdp.until("[...document.querySelectorAll('button')].some(b=>b.innerText.trim()==='Coders')")
+        cdp.js("[...document.querySelectorAll('button')].find(b=>b.innerText.trim()==='Coders').click()")
+        rail = cdp.until("document.body.innerText.toUpperCase().includes('CODERS')"
+                         " && document.body.innerText")
+        assert "agent" in rail.lower(), rail[-300:]
+        print("rails ok: menu opens the coder panel")
 
         #Rails fill from the pipeline state
         cdp.until("document.body.innerText.toUpperCase().includes('IDLE')")
         print("state ok: idle phase painted")
         print("tail:", (cdp.js("document.body.innerText") or "")[-160:].replace("\n", " | "))
+
+        #Close it again so the chat is unobstructed
+        cdp.js("(() => { const b=[...document.querySelectorAll('button')]"
+               ".find(b=>b.title==='Close'); if (b) b.click(); return true; })()")
 
         #One direct prompt goes to the WebUI and streams back
         cdp.js("window.__errs=[];addEventListener('unhandledrejection',"

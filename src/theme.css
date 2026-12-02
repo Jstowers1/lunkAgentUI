@@ -1,17 +1,18 @@
-/*LunkAgent theme. Dark palette shared with the old GTK shell.*/
+/*LunkAgent theme. Dark, modern, mono type kept from the first build.*/
 @import "tailwindcss";
 
 @theme {
-  --color-ink: #0b1020;
-  --color-panel: #111827;
-  --color-raise: #1f2937;
-  --color-line: #374151;
-  --color-fg: #e5e7eb;
-  --color-mute: #9ca3af;
-  --color-accent: #3b82f6;
-  --color-done: #22c55e;
-  --color-fail: #ef4444;
-  --color-idle: #6b7280;
+  --color-ink: #070a12;
+  --color-panel: #0d1220;
+  --color-raise: #151c2e;
+  --color-line: #243149;
+  --color-fg: #e8edf7;
+  --color-mute: #8b98b3;
+  --color-accent: #5b8cff;
+  --color-violet: #a78bfa;
+  --color-done: #34d399;
+  --color-fail: #f87171;
+  --color-idle: #64748b;
   --font-mono: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, monospace;
 }
 
@@ -20,11 +21,18 @@ body,
 #root {
   height: 100%;
   margin: 0;
-  background: var(--color-ink);
   color: var(--color-fg);
   font-family: var(--font-mono);
   overscroll-behavior: none;
   -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  background:
+    radial-gradient(900px 420px at 12% -10%, #1b2a55 0%, transparent 62%),
+    radial-gradient(760px 380px at 92% 4%, #3a2460 0%, transparent 58%),
+    linear-gradient(180deg, #070a12 0%, #080c16 55%, #060810 100%);
+  background-attachment: fixed;
 }
 
 /*Safe area for the iPhone notch and home bar*/
@@ -35,14 +43,15 @@ body,
   padding-bottom: env(safe-area-inset-bottom);
 }
 
-/*Vertical rail label, one letter per line like the wireframe*/
-.rail-letters {
-  writing-mode: vertical-rl;
-  text-orientation: upright;
-  letter-spacing: 0.35em;
-  font-size: 13px;
-  font-weight: 600;
-  text-transform: uppercase;
+/*Glass panel used by the header, rails and popovers*/
+.glass {
+  background: rgba(19, 26, 42, 0.72);
+  backdrop-filter: blur(18px) saturate(1.2);
+  border: 1px solid rgba(120, 145, 200, 0.16);
+}
+
+.glow {
+  box-shadow: 0 0 0 1px rgba(91, 140, 255, 0.25), 0 10px 40px -12px rgba(91, 140, 255, 0.55);
 }
 
 .scroll-thin {
@@ -51,20 +60,23 @@ body,
 }
 .scroll-thin::-webkit-scrollbar {
   width: 8px;
+  height: 8px;
 }
 .scroll-thin::-webkit-scrollbar-thumb {
   background: var(--color-line);
   border-radius: 4px;
 }
 
-/*Thinking dots*/
+/*Status light*/
 @keyframes pulse-dot {
   0%,
   100% {
-    opacity: 0.25;
+    opacity: 0.35;
+    transform: scale(0.9);
   }
   50% {
     opacity: 1;
+    transform: scale(1.1);
   }
 }
 .pulse {

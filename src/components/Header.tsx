@@ -1,126 +1,237 @@
 import { useState } from "react";
-import { colorFor, type Config, type OrchState } from "../api";
+import { colorFor, type SessionRow, type Usage } from "../api";
 
 type Props = {
-  cfg: Config;
-  state: OrchState | null;
-  onCwd: (cwd: string) => void;
+  phase: string;
+  title: string;
+  sessions: SessionRow[];
+  sessionId: string;
+  cwd: string;
+  usage: Usage | null;
+  limits: Record<string, number>;
+  onPickSession: (id: string) => void;
+  onNewChat: () => void;
+  onRail: (side: "planner" | "coder") => void;
+  onVault: () => void;
+  onSettings: () => void;
   onOpenWebui: () => void;
-  onToggle: (side: "planner" | "coder") => void;
-  compact: boolean;
 };
 
-function projectName(cwd: string): string {
-  const parts = cwd.replace(/\/+$/, "").split("/");
-  return parts[parts.length - 1] || cwd || "No project";
+/** Short label for a provider id.*/
+export function shortName(provider: string): string {
+  const p = provider.toLowerCase();
+  if (p.includes("electronhub")) return "EH";
+  if (p.includes("deeprelay")) return "DR";
+  if (p.includes("google") || p.includes("gemini")) return "GG";
+  if (p.startsWith("custom:")) return provider.slice(7);
+  if (p === "custom") return "custom";
+  return p.length > 8 ? p.slice(0, 8) : p;
 }
 
-export default function Header({
-  cfg,
-  state,
-  onCwd,
-  onOpenWebui,
-  onToggle,
-  compact,
-}: Props) {
-  const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState(cfg.cwd);
-  const phase = state?.phase || "idle";
-  const cwd = state?.job?.cwd || cfg.cwd;
+function Icon({ d, size = 18 }: { d: string; size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor"
+      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d={d} />
+    </svg>
+  );
+}
+
+const ICONS = {
+  menu: "M4 7h16M4 12h16M4 17h16",
+  robot: "M9 3v3M15 3v3M6 6h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM9 11v2M15 11v2M4 12H2M22 12h-2",
+  chevron: "M6 9l6 6 6-6",
+  plus: "M12 5v14M5 12h14",
+  planner: "M4 6h16M4 12h10M4 18h13",
+  coder: "M9 6L3 12l6 6M15 6l6 6-6 6",
+  vault: "M4 5h7l2 2h7v12H4z",
+  gear: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 12a7 7 0 0 0-.1-1l2-1.5-2-3.4-2.3 1a7 7 0 0 0-1.7-1L14.6 3h-4l-.3 2.6a7 7 0 0 0-1.7 1l-2.3-1-2 3.4L6 11a7 7 0 0 0 0 2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 1.7 1l.3 2.6h4l.3-2.6a7 7 0 0 0 1.7-1l2.3 1 2-3.4-2-1.5c.1-.3.1-.7.1-1z",
+  web: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c2.5 2.4 3.8 5.6 3.8 9S14.5 18.6 12 21c-2.5-2.4-3.8-5.6-3.8-9S9.5 5.4 12 3z",
+};
+
+function Dot({ color, pulse }: { color: string; pulse?: boolean }) {
+  return (
+    <span
+      className={"h-2 w-2 shrink-0 rounded-full " + (pulse ? "pulse" : "")}
+      style={{ background: color, boxShadow: `0 0 8px ${color}` }}
+    />
+  );
+}
+
+function Bar({ used, cap }: { used: number; cap: number }) {
+  const pct = cap > 0 ? Math.min(100, (used / cap) * 100) : 0;
+  const color = pct > 90 ? "#f87171" : pct > 70 ? "#fbbf24" : "#5b8cff";
+  return (
+    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+      <div className="h-full rounded-full" style={{ width: `${pct}%`, background: color }} />
+    </div>
+  );
+}
+
+function compact(n: number): string {
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(n);
+}
+
+export default function Header(p: Props) {
+  const [menu, setMenu] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [picker, setPicker] = useState(false);
+  //EH and DR are the two keys the app is set up for, so both always show
+  const rows = [...(p.usage?.providers || [])];
+  if (!rows.some((r) => /deep/i.test(r.provider))) {
+    rows.push({ provider: "deeprelay", input: 0, output: 0, chats: 0 });
+  }
+
+  const item = (label: string, icon: string, onClick: () => void) => (
+    <button
+      key={label}
+      onClick={() => {
+        setMenu(false);
+        onClick();
+      }}
+      className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[12px] text-fg/90 hover:bg-white/10"
+    >
+      <span className="text-mute">
+        <Icon d={icon} size={15} />
+      </span>
+      {label}
+    </button>
+  );
 
   return (
-    <header className="safe-t shrink-0 border-b border-line bg-panel">
-      <div className="flex h-12 items-center gap-2 px-2">
-        <button
-          onClick={onOpenWebui}
-          title="Open the full Hermes WebUI"
-          className="grid h-9 w-9 place-items-center rounded-lg bg-raise text-sm font-bold text-white hover:bg-line"
-        >
-          H
-        </button>
-
-        <button
-          onClick={() => onToggle("planner")}
-          title="Planner"
-          className="grid h-9 w-9 place-items-center rounded-lg text-mute hover:bg-raise hover:text-fg md:hidden"
-        >
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.7">
-            <path d="M4 6h16M4 12h10M4 18h13" strokeLinecap="round" />
-          </svg>
-        </button>
-
-        <div className="relative min-w-0 flex-1">
+    <header className="safe-t sticky top-0 z-30 shrink-0">
+      <div className="glass flex h-13 items-center gap-1.5 border-x-0 border-t-0 px-2 py-2">
+        <div className="relative">
           <button
-            onClick={() => {
-              setDraft(cwd);
-              setOpen((v) => !v);
-            }}
-            className="mx-auto flex max-w-[420px] items-center gap-2 truncate rounded-lg border border-dashed border-line px-3 py-1.5 text-sm text-fg hover:border-accent"
-            title="Current workspace. Click to swap."
+            onClick={() => setMenu((v) => !v)}
+            title="Menu"
+            className="grid h-9 w-9 place-items-center rounded-xl text-mute hover:bg-white/10 hover:text-fg"
           >
-            <span className="truncate">{projectName(cwd)}</span>
-            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M6 9l6 6 6-6" strokeLinecap="round" />
-            </svg>
+            <Icon d={ICONS.menu} />
           </button>
-
-          {open && (
-            <div className="absolute left-1/2 top-11 z-30 w-[min(92vw,420px)] -translate-x-1/2 rounded-lg border border-line bg-raise p-2 shadow-2xl">
-              <p className="px-1 pb-2 text-[11px] uppercase tracking-wide text-mute">
-                Working directory
-              </p>
-              <input
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    onCwd(draft.trim());
-                    setOpen(false);
-                  }
-                }}
-                placeholder="/home/you/code/project"
-                className="w-full rounded-md border border-line bg-panel px-2 py-1.5 text-sm text-fg outline-none focus:border-accent"
-              />
-              <div className="mt-2 flex justify-end gap-2">
-                <button
-                  onClick={() => setOpen(false)}
-                  className="rounded-md px-3 py-1 text-xs text-mute hover:text-fg"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={() => {
-                    onCwd(draft.trim());
-                    setOpen(false);
-                  }}
-                  className="rounded-md bg-accent px-3 py-1 text-xs font-semibold text-white"
-                >
-                  Use
-                </button>
+          {menu && (
+            <>
+              <div className="fixed inset-0 z-10" onClick={() => setMenu(false)} />
+              <div className="glass absolute left-0 top-11 z-20 w-56 rounded-xl p-1.5 shadow-2xl">
+                {item("Planner", ICONS.planner, () => p.onRail("planner"))}
+                {item("Coders", ICONS.coder, () => p.onRail("coder"))}
+                {item("Vault", ICONS.vault, p.onVault)}
+                {item("Open Hermes WebUI", ICONS.web, p.onOpenWebui)}
+                <div className="my-1 h-px bg-white/10" />
+                {item("Settings", ICONS.gear, p.onSettings)}
               </div>
-            </div>
+            </>
           )}
         </div>
 
-        {!compact && (
-          <div className="flex items-center gap-2 rounded-lg border border-line px-2 py-1">
-            <span
-              className={"h-2 w-2 rounded-full " + (phase === "idle" ? "pulse" : "")}
-              style={{ background: colorFor(phase) }}
-            />
-            <span className="text-[11px] uppercase tracking-wide text-mute">{phase}</span>
-          </div>
-        )}
+        <div className="relative">
+          <button
+            onClick={() => setUsageOpen((v) => !v)}
+            title="API usage"
+            className="grid h-9 w-9 place-items-center rounded-xl bg-gradient-to-br from-accent/30 to-violet/30 text-fg hover:from-accent/50 hover:to-violet/50"
+          >
+            <Icon d={ICONS.robot} />
+          </button>
+          {usageOpen && (
+            <>
+              <div className="fixed inset-0 z-10" onClick={() => setUsageOpen(false)} />
+              <div className="glass absolute left-0 top-11 z-20 w-72 rounded-xl p-3 shadow-2xl">
+                <p className="text-[11px] uppercase tracking-widest text-mute">API usage</p>
+                {!p.usage?.ok && (
+                  <p className="mt-2 text-[12px] text-mute">
+                    {p.usage?.reason || "No usage data."}
+                  </p>
+                )}
+                {rows.map((r) => {
+                  const used = r.input + r.output;
+                  const cap = p.limits[shortName(r.provider)] || 0;
+                  return (
+                    <div key={r.provider} className="mt-2.5">
+                      <div className="flex items-baseline justify-between text-[12px]">
+                        <span className="font-semibold text-fg">{shortName(r.provider)}</span>
+                        <span className="text-mute">
+                          {compact(used)}
+                          {cap ? ` / ${compact(cap)}` : " tokens"}
+                        </span>
+                      </div>
+                      {cap > 0 ? (
+                        <Bar used={used} cap={cap} />
+                      ) : (
+                        <p className="text-[11px] text-mute/70">
+                          no cap set, add one in Settings
+                        </p>
+                      )}
+                      <p className="mt-0.5 text-[10px] text-mute/60">
+                        {r.chats
+                          ? `${compact(r.input)} in / ${compact(r.output)} out, ${r.chats} chats`
+                          : "no usage recorded"}
+                      </p>
+                    </div>
+                  );
+                })}
+                <p className="mt-3 text-[10px] text-mute/60">
+                  Tokens are counted from your Hermes sessions.
+                </p>
+              </div>
+            </>
+          )}
+        </div>
 
-        <button
-          onClick={() => onToggle("coder")}
-          title="Coder"
-          className="grid h-9 w-9 place-items-center rounded-lg text-mute hover:bg-raise hover:text-fg md:hidden"
-        >
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.7">
-            <path d="M9 6L3 12l6 6M15 6l6 6-6 6" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
+        <div className="relative min-w-0 flex-1">
+          <button
+            onClick={() => setPicker((v) => !v)}
+            className="mx-auto flex max-w-[440px] items-center gap-1.5 truncate rounded-xl px-3 py-1.5 text-[13px] font-semibold text-fg hover:bg-white/10"
+            title="Switch chat"
+          >
+            <span className="truncate">{p.title || "New chat"}</span>
+            <span className="text-mute">
+              <Icon d={ICONS.chevron} size={13} />
+            </span>
+          </button>
+          {picker && (
+            <>
+              <div className="fixed inset-0 z-10" onClick={() => setPicker(false)} />
+              <div className="glass absolute left-1/2 top-11 z-20 w-[min(92vw,460px)] -translate-x-1/2 rounded-xl p-1.5 shadow-2xl">
+                <button
+                  onClick={() => {
+                    setPicker(false);
+                    p.onNewChat();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[12px] text-accent hover:bg-white/10"
+                >
+                  <Icon d={ICONS.plus} size={14} /> New chat
+                </button>
+                <div className="my-1 h-px bg-white/10" />
+                <div className="scroll-thin max-h-[60vh] overflow-y-auto">
+                  {p.sessions.map((s) => (
+                    <button
+                      key={s.session_id}
+                      onClick={() => {
+                        setPicker(false);
+                        p.onPickSession(s.session_id);
+                      }}
+                      className={
+                        "block w-full truncate rounded-lg px-2 py-2 text-left text-[12px] hover:bg-white/10 " +
+                        (s.session_id === p.sessionId ? "bg-white/10 text-fg" : "text-fg/80")
+                      }
+                      title={s.title || s.session_id}
+                    >
+                      {s.title || s.session_id}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5 rounded-xl bg-white/5 px-2 py-1.5">
+          <Dot color={colorFor(p.phase)} pulse={p.phase === "idle"} />
+          <span className="text-[10px] uppercase tracking-widest text-mute">{p.phase}</span>
+        </div>
       </div>
     </header>
   );
