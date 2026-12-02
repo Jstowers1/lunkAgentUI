@@ -135,7 +135,7 @@ export default function Rail({ side, state, transcript, onClose, onOpenAgent, on
   const active = agents.filter((a) => a.status === "running").length;
 
   return (
-    <aside className="glass flex h-full w-[320px] shrink-0 flex-col overflow-hidden border-y-0">
+    <div className="glass flex h-full w-[300px] shrink-0 flex-col overflow-hidden border-y-0">
       {side === "planner" ? (
         <>
           <PanelHead
@@ -209,6 +209,6 @@ export default function Rail({ side, state, transcript, onClose, onOpenAgent, on
           </div>
         </>
       )}
-    </aside>
+    </div>
   );
 }

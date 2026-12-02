@@ -124,30 +124,35 @@ def main() -> None:
         cdp.call("Runtime.enable")
 
         url = f"http://127.0.0.1:{app_port}/?server={HOST}&cwd={CWD}"
-        #Seed the throwaway session on the app origin, then load it
+        #Setup asks for one thing only: a bad path used to answer 400 here
         cdp.call("Page.navigate", url=f"http://127.0.0.1:{app_port}/")
         cdp.until("document.body && document.body.innerText")
+        cdp.js("localStorage.clear()")
+        cdp.call("Page.navigate", url=f"http://127.0.0.1:{app_port}/")
+        cdp.until("document.body.innerText.includes('SERVICE ADDRESS')")
+        assert cdp.js("document.querySelectorAll('input').length") == 1, "extra setup field"
+        assert "Project folder" not in cdp.js("document.body.innerText")
+        print("setup ok: address only")
+        #Seed the throwaway session on the app origin, then load it
         sid = new_session(CWD)
         cdp.js("localStorage.setItem('lunkagent.session', %s)" % json.dumps(sid))
         cdp.call("Page.navigate", url=url)
-
         body = cdp.until("document.body && document.body.innerText.length > 0"
                          " && document.body.innerText")
         assert "New chat" in body or "IDLE" in body, body[:400]
-        #The sidebars are gone until the menu asks for them
-        assert not cdp.js("!!document.querySelector('aside')"), "a sidebar is open by default"
+        #Both rails are part of the layout, not something to go looking for
+        assert cdp.js("document.querySelectorAll('aside').length") == 2, "rails missing"
+        assert "PLANNER" in body.upper() and "CODERS" in body.upper(), body[:400]
         assert cdp.js("!!document.querySelector('button[title=\"Menu\"]')"), "no menu"
         assert cdp.js("!!document.querySelector('button[title=\"API usage\"]')"), "no robot"
-        print("shell ok: header, menu, robot, no sidebars")
+        print("shell ok: header, menu, robot, two rails")
 
-        #The menu opens the rails
+        #The menu toggles a rail away and back
         cdp.js("document.querySelector('button[title=\"Menu\"]').click()")
         cdp.until("[...document.querySelectorAll('button')].some(b=>b.innerText.trim()==='Coders')")
         cdp.js("[...document.querySelectorAll('button')].find(b=>b.innerText.trim()==='Coders').click()")
-        rail = cdp.until("document.body.innerText.toUpperCase().includes('CODERS')"
-                         " && document.body.innerText")
-        assert "agent" in rail.lower(), rail[-300:]
-        print("rails ok: menu opens the coder panel")
+        cdp.until("document.querySelectorAll('aside').length === 1")
+        print("rails ok: menu hides the coder panel")
 
         #Rails fill from the pipeline state
         cdp.until("document.body.innerText.toUpperCase().includes('IDLE')")

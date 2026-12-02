@@ -3,14 +3,15 @@ import { trimBase, type Config } from "../api";
 
 type Props = { cfg: Config; onSave: (cfg: Config) => void };
 
+/*One field. The service reports its own project folder, so nothing else
+  has to be typed here.*/
 export default function Setup({ cfg, onSave }: Props) {
   const [server, setServer] = useState(cfg.server);
-  const [cwd, setCwd] = useState(cfg.cwd);
 
   function submit() {
     const base = trimBase(server);
     if (!base) return;
-    onSave({ server: base, cwd: cwd.trim(), limits: cfg.limits || {} });
+    onSave({ server: base, cwd: "", limits: cfg.limits || {} });
   }
 
   return (
@@ -35,21 +36,8 @@ export default function Setup({ cfg, onSave }: Props) {
           className="mt-1 w-full rounded-lg border border-line bg-raise px-3 py-2 text-[13px] text-fg outline-none focus:border-accent"
         />
         <p className="mt-1 text-[11px] text-mute">
-          Port 8788. Chat is proxied through it, so one address is enough.
+          Port 8788. Chat, usage and the vault all come through it.
         </p>
-
-        <label className="mt-4 block text-[11px] uppercase tracking-wide text-mute">
-          Project folder on the host
-        </label>
-        <input
-          value={cwd}
-          onChange={(e) => setCwd(e.target.value)}
-          placeholder="/home/you/code/project"
-          autoCapitalize="off"
-          autoCorrect="off"
-          spellCheck={false}
-          className="mt-1 w-full rounded-lg border border-line bg-raise px-3 py-2 text-[13px] text-fg outline-none focus:border-accent"
-        />
 
         <button
           onClick={submit}
@@ -60,7 +48,7 @@ export default function Setup({ cfg, onSave }: Props) {
         </button>
         {cfg.server && (
           <button
-            onClick={() => onSave({ server: "", cwd: cfg.cwd, limits: cfg.limits || {} })}
+            onClick={() => onSave({ server: "", cwd: "", limits: cfg.limits || {} })}
             className="mt-2 w-full rounded-lg py-2 text-[12px] text-mute hover:text-fg"
           >
             Forget this server

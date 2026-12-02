@@ -49,15 +49,22 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [smart, setSmartState] = useState(smartOn);
   const [model, setModel] = useState("");
+  /*The folder comes from the service, so the user never types a path.*/
+  const [cwd, setCwd] = useState("");
   const [error, setError] = useState("");
   const [state, setState] = useState<OrchState | null>(null);
   const [transcript, setTranscript] = useState<Transcript | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
-  const [rail, setRail] = useState<"planner" | "coder" | null>(null);
+  //Wide screens hold both rails; a tall narrow one opens them on demand
+  const wide = () => typeof window !== "undefined" && window.innerWidth >= 1100;
+  const [rail, setRail] = useState<{ planner: boolean; coder: boolean }>(() => ({
+    planner: wide(),
+    coder: wide(),
+  }));
   const [view, setView] = useState<View>({ kind: "chat" });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [narrow, setNarrow] = useState(
-    () => typeof window !== "undefined" && window.innerWidth < 900,
+    () => typeof window !== "undefined" && window.innerWidth < 1100,
   );
   const esRef = useRef<EventSource | null>(null);
   const streamIdRef = useRef("");
@@ -65,7 +72,7 @@ export default function App() {
   const seenEvent = useRef(-1);
 
   useEffect(() => {
-    const onResize = () => setNarrow(window.innerWidth < 900);
+    const onResize = () => setNarrow(window.innerWidth < 1100);
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -134,15 +141,28 @@ export default function App() {
     let alive = true;
     (async () => {
       try {
+        //The service knows its own project folder; ask once per server
+        const home = await orchApi.config(cfg.server).catch(() => null);
+        if (!alive) return;
+        const ws = home?.cwd || "";
+        setCwd(ws);
         let id = sessionId;
         if (!id) {
-          id = (await webui.create(cfg.server, cfg.cwd)).session_id;
+          id = (await webui.create(cfg.server, ws)).session_id;
         }
         const detail = await webui.session(cfg.server, id);
         if (!alive) return;
+        //Resolve the model before the id lands, or this effect re-runs and
+        //the continuation is cancelled
+        let label = detail.session?.model || "";
+        if (!label) {
+          const list = await webui.models(cfg.server).catch(() => null);
+          label = list?.default_model || "";
+        }
+        if (!alive) return;
+        if (label) setModel(label);
         setSessionId(id);
         localStorage.setItem(SESSION_KEY, id);
-        if (detail.session?.model) setModel(detail.session.model);
         setMessages(normalize(detail.session?.messages || []));
         void refreshSessions();
       } catch (e) {
@@ -152,12 +172,12 @@ export default function App() {
     return () => {
       alive = false;
     };
-  }, [cfg.server, sessionId, cfg.cwd, refreshSessions]);
+  }, [cfg.server, sessionId, refreshSessions]);
 
   /*Fetch the full job transcript when a rail or a detail view is open.*/
   useEffect(() => {
     if (!cfg.server || !sessionId) return;
-    const open = rail !== null || view.kind !== "chat";
+    const open = rail.planner || rail.coder || view.kind !== "chat";
     if (!open) return;
     const stamp = state?.last_event_id ?? 0;
     if (stamp === seenEvent.current) return;
@@ -194,13 +214,13 @@ export default function App() {
     async (text: string): Promise<boolean> => {
       if (!cfg.server) return false;
       setError("");
-      const cwd = state?.job?.cwd || cfg.cwd;
+      const runCwd = state?.job?.cwd || cwd;
 
       if (smart) {
         try {
           const res = await orchApi.send(cfg.server, {
             prompt: text,
-            cwd,
+            cwd: runCwd,
             session_id: sessionId,
           });
           if (!res.ok) {
@@ -310,7 +330,7 @@ export default function App() {
   const newChat = useCallback(async () => {
     if (!cfg.server) return;
     try {
-      const made = await webui.create(cfg.server, cfg.cwd);
+      const made = await webui.create(cfg.server, cwd);
       pickSession(made.session_id);
       void refreshSessions();
     } catch (e) {
@@ -335,14 +355,14 @@ export default function App() {
   const agent =
     view.kind === "agent" ? (state?.agents || []).find((a) => a.index === view.index) || null : null;
 
-  const railEl = rail && (
+  const railEl = (side: "planner" | "coder") => (
     <Rail
-      side={rail}
+      side={side}
       state={state}
       transcript={transcript}
-      onClose={() => setRail(null)}
+      onClose={() => setRail((r) => ({ ...r, [side]: false }))}
       onOpenAgent={(index) => setView({ kind: "agent", index })}
-      onMaximize={() => setView(rail === "planner" ? { kind: "planner" } : { kind: "chat" })}
+      onMaximize={() => setView(side === "planner" ? { kind: "planner" } : { kind: "chat" })}
     />
   );
 
@@ -353,13 +373,13 @@ export default function App() {
         title={title}
         sessions={sessions}
         sessionId={sessionId}
-        cwd={state?.job?.cwd || cfg.cwd}
+        cwd={state?.job?.cwd || cwd}
         usage={usage}
         limits={cfg.limits || {}}
         onPickSession={pickSession}
         onNewChat={() => void newChat()}
         onRail={(side) => {
-          setRail((r) => (r === side ? null : side));
+          setRail((r) => ({ ...r, [side]: !r[side] }));
           setView({ kind: "chat" });
         }}
         onVault={() => setView({ kind: "vault" })}
@@ -368,7 +388,7 @@ export default function App() {
       />
 
       <div className="relative flex min-h-0 flex-1">
-        {!narrow && railEl}
+        {rail.planner && !narrow && <aside className="shrink-0">{railEl("planner")}</aside>}
 
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           {view.kind === "chat" && (
@@ -384,7 +404,7 @@ export default function App() {
               onSend={send}
               onStop={() => void stop()}
               model={model}
-              cwd={state?.job?.cwd || cfg.cwd}
+              cwd={state?.job?.cwd || cwd}
               error={error}
             />
           )}
@@ -403,10 +423,17 @@ export default function App() {
           )}
         </main>
 
-        {railEl && narrow && (
+        {rail.coder && !narrow && <aside className="shrink-0">{railEl("coder")}</aside>}
+
+        {narrow && (rail.planner || rail.coder) && (
           <div className="absolute inset-0 z-20 flex bg-black/60 backdrop-blur-sm">
-            <div className="h-full max-w-[85vw]">{railEl}</div>
-            <div className="flex-1" onClick={() => setRail(null)} />
+            <div className="h-full max-w-[85vw]">
+              {railEl(rail.planner ? "planner" : "coder")}
+            </div>
+            <div
+              className="flex-1"
+              onClick={() => setRail({ planner: false, coder: false })}
+            />
           </div>
         )}
       </div>

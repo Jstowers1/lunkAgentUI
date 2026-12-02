@@ -138,7 +138,7 @@ export default function Chat({
             >
               SMART
             </button>
-            <span className="truncate">{model || "no model"}</span>
+            {model && <span className="truncate">{model}</span>}
             <span className="truncate opacity-70" title={cwd}>
               {cwd || "no cwd"}
             </span>

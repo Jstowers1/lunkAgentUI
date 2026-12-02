@@ -40,7 +40,7 @@ export default function Settings({ cfg, onSave, onClose }: Props) {
         <input value={server} onChange={(e) => setServer(e.target.value)} className={FIELD} />
 
         <label className="mt-3 block text-[10px] uppercase tracking-widest text-mute">
-          Working directory
+          Working directory (blank uses the service folder)
         </label>
         <input value={cwd} onChange={(e) => setCwd(e.target.value)} className={FIELD} />
 

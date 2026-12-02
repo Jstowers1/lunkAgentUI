@@ -132,10 +132,16 @@ export const webui = {
   session(base: string, id: string): Promise<{
     session: { messages?: Msg[]; model?: string; title?: string };
   }> {
+    //An empty id is the moment before a new chat lands, not an error
+    if (!id) return Promise.resolve({ session: {} });
     return req(`${base}/webui/api/session?session_id=${encodeURIComponent(id)}`);
   },
   create(base: string, workspace: string): Promise<{ session_id: string }> {
     return post(`${base}/webui/api/session/new`, { workspace: workspace || undefined });
+  },
+  /*A fresh chat has no model yet; the default is what it will use.*/
+  models(base: string): Promise<{ default_model?: string }> {
+    return req(`${base}/webui/api/models`);
   },
   start(
     base: string,
@@ -155,6 +161,9 @@ export const webui = {
 };
 
 export const orch = {
+  config(base: string): Promise<{ ok: boolean; cwd: string }> {
+    return req(`${base}/api/v1/config`);
+  },
   state(base: string, sid: string): Promise<OrchState> {
     return req(`${base}/api/v1/state?session_id=${encodeURIComponent(sid)}`);
   },

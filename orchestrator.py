@@ -34,7 +34,8 @@ WORK_ARGS = shlex.split(os.environ.get(
 MAX_AGENTS = int(os.environ.get("ORCH_MAX_AGENTS", "4"))
 PLAN_TIMEOUT = float(os.environ.get("ORCH_PLAN_TIMEOUT", "600"))
 WORK_TIMEOUT = float(os.environ.get("ORCH_WORK_TIMEOUT", "1800"))
-VAULT = os.environ.get("ORCH_VAULT", "")
+VAULT = os.environ.get("ORCH_VAULT") or ""
+REPO = Path(__file__).resolve().parent
 NTFY = os.environ.get("NTFY_TOPIC", "")
 #The app talks only to this service; WebUI calls are proxied under /webui/
 def _webui_base():
@@ -325,7 +326,7 @@ class Orch:
 
     def send(self, body):
         prompt = str(body.get("prompt") or "").strip()
-        cwd = str(body.get("cwd") or "")
+        cwd = str(body.get("cwd") or "") or str(REPO)
         sid = str(body.get("session_id") or "")
         if not prompt:
             return {"ok": False, "reason": "empty prompt"}
@@ -702,6 +703,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/v1/job":
             sid = parse_qs(url.query).get("session_id", [""])[0]
             return self.send_json(ORCH.transcript(sid))
+        if url.path == "/api/v1/config":
+            return self.send_json({"ok": True, "cwd": str(REPO)})
         if url.path == "/api/v1/usage":
             return self.send_json(usage())
         if url.path == "/api/v1/vault":
