@@ -210,6 +210,19 @@ export default function App() {
     void refreshSessions();
   }, [state, refreshSessions]);
 
+  const steer = useCallback(
+    async (note: string) => {
+      if (!cfg.server) return;
+      try {
+        const res = await orchApi.steer(cfg.server, sessionId, note);
+        if (!res.ok) setError(res.reason || "the note did not reach a task");
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [cfg.server, sessionId],
+  );
+
   const send = useCallback(
     async (text: string): Promise<boolean> => {
       if (!cfg.server) return false;
@@ -227,7 +240,10 @@ export default function App() {
             setError(res.reason || "the pipeline is busy");
             return false;
           }
-          setMessages((m) => [...m, { role: "user", content: text }]);
+          setMessages((m) => [
+            ...m,
+            { role: "user", content: res.queued ? `${text}  (queued ${res.queued})` : text },
+          ]);
           return true;
         } catch (e) {
           setError(String(e));
@@ -363,6 +379,7 @@ export default function App() {
       onClose={() => setRail((r) => ({ ...r, [side]: false }))}
       onOpenAgent={(index) => setView({ kind: "agent", index })}
       onMaximize={() => setView(side === "planner" ? { kind: "planner" } : { kind: "chat" })}
+      onSteer={side === "planner" ? steer : undefined}
     />
   );
 

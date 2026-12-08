@@ -132,9 +132,15 @@ export const webui = {
   session(base: string, id: string): Promise<{
     session: { messages?: Msg[]; model?: string; title?: string };
   }> {
+    type Out = { session: { messages?: Msg[]; model?: string; title?: string } };
     //An empty id is the moment before a new chat lands, not an error
     if (!id) return Promise.resolve({ session: {} });
-    return req(`${base}/webui/api/session?session_id=${encodeURIComponent(id)}`);
+    //A chat that is not on disk yet is an empty chat, not a red error
+    return req<Out>(`${base}/webui/api/session?session_id=${encodeURIComponent(id)}`)
+      .catch((e): Out => {
+        if (String(e).includes("404")) return { session: {} };
+        throw e;
+      });
   },
   create(base: string, workspace: string): Promise<{ session_id: string }> {
     return post(`${base}/webui/api/session/new`, { workspace: workspace || undefined });
@@ -170,7 +176,7 @@ export const orch = {
   send(
     base: string,
     body: { prompt: string; cwd: string; session_id: string },
-  ): Promise<{ ok: boolean; job_id?: string; reason?: string }> {
+  ): Promise<{ ok: boolean; job_id?: string; reason?: string; queued?: number }> {
     return post(`${base}/api/v1/chat/send`, { ...body, mode: "smart", action: "queue" });
   },
   job(base: string, sid: string): Promise<Transcript> {
@@ -190,6 +196,9 @@ export const orch = {
   },
   stop(base: string): Promise<{ ok: boolean }> {
     return post(`${base}/api/v1/stop`, {});
+  },
+  steer(base: string, sid: string, note: string): Promise<{ ok: boolean; reason?: string }> {
+    return post(`${base}/api/v1/steer`, { session_id: sid, note });
   },
 };
 

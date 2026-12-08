@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { colorFor, type Agent, type OrchState, type Transcript } from "../api";
 
 type Side = "planner" | "coder";
@@ -9,6 +10,7 @@ type Props = {
   onClose: () => void;
   onOpenAgent: (index: number) => void;
   onMaximize: () => void;
+  onSteer?: (note: string) => void;
 };
 
 const CUTE = ["🛠️", "🧩", "🔮", "🚀", "🍀", "🐝", "🧠", "⚙️", "🦊", "🌱"];
@@ -129,7 +131,16 @@ function AgentCard({ agent, onClick }: { agent: Agent; onClick: () => void }) {
   );
 }
 
-export default function Rail({ side, state, transcript, onClose, onOpenAgent, onMaximize }: Props) {
+export default function Rail({
+  side,
+  state,
+  transcript,
+  onClose,
+  onOpenAgent,
+  onMaximize,
+  onSteer,
+}: Props) {
+  const [note, setNote] = useState("");
   const agents = state?.agents || [];
   const plan = state?.plan;
   const active = agents.filter((a) => a.status === "running").length;
@@ -184,6 +195,33 @@ export default function Rail({ side, state, transcript, onClose, onOpenAgent, on
                     $ {v}
                   </p>
                 ))}
+              </Section>
+            )}
+            {onSteer && state?.phase === "orchestrator" && (
+              <Section label="Steer before the workers start">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const text = note.trim();
+                    if (!text) return;
+                    setNote("");
+                    onSteer(text);
+                  }}
+                  className="flex gap-1"
+                >
+                  <input
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    placeholder="Add a note to the plan"
+                    className="min-w-0 flex-1 rounded-md border border-white/10 bg-black/30 px-2 py-1 text-[11px] text-fg outline-none focus:border-accent"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-md bg-white/10 px-2 text-[11px] text-fg hover:bg-white/20"
+                  >
+                    Add
+                  </button>
+                </form>
               </Section>
             )}
           </div>

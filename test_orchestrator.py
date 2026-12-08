@@ -63,6 +63,15 @@ def post(url, body):
         return json.loads(r.read().decode())
 
 
+def get_raw(url):
+    """A GET that returns (status, body) instead of raising on 4xx."""
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode() or "{}")
+
+
 def read_stream(base, after=0, want=1, limit=30.0):
     """Read SSE events until want events arrive or the time limit passes"""
     out, end = [], time.monotonic() + limit
@@ -192,9 +201,72 @@ def repair_case():
     print("conflict repair ok")
 
 
+def wait_up(proc, base):
+    """Poll until the service answers, or fail with its output."""
+    for _ in range(100):
+        try:
+            return get(base + "/api/v1/state")
+        except Exception:
+            if proc.poll() is not None:
+                raise AssertionError("service exited: " + proc.stdout.read())
+            time.sleep(0.1)
+    raise AssertionError("service did not start")
+
+
+def steer_case():
+    """A note typed during planning reaches the worker briefs"""
+    bin_dir = Path(tempfile.mkdtemp(prefix="orch-bin-"))
+    db = Path(tempfile.mkdtemp(prefix="orch-db-")) / "events.db"
+    repo = make_repo()
+    planner = bin_dir / "slow-plan.sh"
+    #The pause is the point: it leaves a window to type a note
+    planner.write_text("#!/bin/sh\nsleep 1.2\ncat <<'EOF'\n"
+                       + json.dumps(PLAN) + "\nEOF\n")
+    planner.chmod(0o755)
+    _, worker = make_fake_agents(bin_dir, PLAN)
+    port = free_port()
+    env = dict(os.environ, ORCH_PORT=str(port), ORCH_BIND="127.0.0.1",
+               ORCH_DB=str(db), ORCH_PLAN_CMD=str(planner),
+               ORCH_WORK_CMD=str(worker), ORCH_MAX_AGENTS="4", NTFY_TOPIC="")
+    proc = subprocess.Popen([sys.executable, str(HERE / "orchestrator.py")],
+                            env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        wait_up(proc, base)
+        res = post(base + "/api/v1/chat/send",
+                   {"prompt": "make two files", "cwd": str(repo),
+                    "session_id": "chatS"})
+        assert res.get("ok") is True, res
+        #Straight away, while the planner is still thinking
+        got = post(base + "/api/v1/steer",
+                   {"session_id": "chatS", "note": "use tabs not spaces"})
+        assert got.get("ok") is True, got
+        end = time.monotonic() + 60
+        state = get(base + "/api/v1/state")
+        while time.monotonic() < end and state["phase"] not in ("done", "failed"):
+            time.sleep(0.2)
+            state = get(base + "/api/v1/state")
+        assert state["phase"] == "done", state
+        tr = get(base + "/api/v1/job?session_id=chatS")
+        lines = "\n".join(l for a in tr["agents"] for l in a["lines"])
+        assert "use tabs not spaces" in lines, lines[:400]
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(repo, ignore_errors=True)
+        shutil.rmtree(db.parent, ignore_errors=True)
+        shutil.rmtree(bin_dir, ignore_errors=True)
+    print("steer ok")
+
+
 def run():
     duplicate_case()
     repair_case()
+    steer_case()
     bin_dir = Path(tempfile.mkdtemp(prefix="orch-bin-"))
     db = Path(tempfile.mkdtemp(prefix="orch-db-")) / "events.db"
     repo = make_repo()
@@ -213,16 +285,7 @@ def run():
                             stderr=subprocess.STDOUT, text=True)
     base = f"http://127.0.0.1:{port}"
     try:
-        for _ in range(100):
-            try:
-                state = get(base + "/api/v1/state")
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise AssertionError("service exited: " + proc.stdout.read())
-                time.sleep(0.1)
-        else:
-            raise AssertionError("service did not start")
+        state = wait_up(proc, base)
 
         need(state, STATE, "state")
         assert state["phase"] == "idle", state["phase"]
@@ -294,6 +357,19 @@ def run():
         tail = read_stream(base, after=ids[len(ids) // 2], want=1, limit=3.0)
         assert tail and tail[0]["event_id"] > ids[len(ids) // 2]
 
+        #A restart keeps the rails: the snapshot is on disk
+        proc.terminate()
+        proc.wait(timeout=10)
+        proc = subprocess.Popen([sys.executable, str(HERE / "orchestrator.py")],
+                                env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        wait_up(proc, base)
+        kept = get(base + "/api/v1/state?session_id=chatA")
+        assert kept["job"] and kept["job"]["id"] == job_id, kept
+        assert kept["phase"] == "done" and len(kept["agents"]) == 2, kept
+        assert get(base + "/api/v1/state?session_id=chatB")["phase"] == "idle"
+        assert (repo / "a.txt").read_text().strip() == "a", "worker output lost"
+
         #Stop on an idle service is a no-op, not an error
         assert post(base + "/api/v1/stop", {}).get("ok") is True
 
@@ -301,6 +377,15 @@ def run():
         res2 = post(base + "/api/v1/chat/send",
                     {"prompt": "again", "mode": "smart", "cwd": str(repo)})
         assert res2["job_id"] != job_id, "job id reused"
+
+        #The repo listing and one file read, path-guarded
+        files = get(base + "/api/v1/files?cwd=" + str(repo))
+        assert files["ok"] and "a.txt" in files["files"], files
+        one = get(base + "/api/v1/files/read?cwd=" + str(repo) + "&path=a.txt")
+        assert one["ok"] and one["text"].strip() == "a", one
+        out = get_raw(base + "/api/v1/files/read?cwd=" + str(repo)
+                      + "&path=../../etc/passwd")
+        assert out[0] == 400 and "outside" in out[1].get("reason", ""), out
         print("orchestrator ok: 2 agents, merged, %d events" % len(events))
     finally:
         proc.terminate()

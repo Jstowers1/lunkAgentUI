@@ -21,7 +21,7 @@ from pathlib import Path
 from websockets.sync.client import connect
 
 HERE = Path(__file__).resolve().parent
-HOST = os.environ.get("LUNKAGENT_SERVER", "http://127.0.0.1:8788")
+HOST = os.environ.get("LUNKAGENT_SERVER", "")
 CWD = os.environ.get("LUNKAGENT_CWD", str(HERE))
 PROFILE = Path.home() / ".cache" / "lunkagent-cdp"
 PORT = 9333
@@ -30,6 +30,26 @@ PORT = 9333
 def free(port: int) -> bool:
     with socket.socket() as s:
         return s.connect_ex(("127.0.0.1", port)) != 0
+
+
+def default_host() -> str:
+    """127.0.0.1, unless the service only listens on another address."""
+    if not free(8788):
+        return "http://127.0.0.1:8788"
+    home = Path.home()
+    for path in (home / ".config" / "systemd" / "user"
+                 / "lunkagent-orchestrator.service",
+                 home / ".config" / "lunkagent" / "env"):
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if "ORCH_BIND=" in line:
+                bind = line.split("ORCH_BIND=", 1)[1].strip().strip('"')
+                if bind and bind != "0.0.0.0":
+                    return f"http://{bind}:8788"
+    return "http://127.0.0.1:8788"
 
 
 def pick_port() -> int:
@@ -92,6 +112,8 @@ class Cdp:
 
 
 def main() -> None:
+    global HOST
+    HOST = HOST or default_host()
     if not (HERE / "dist" / "index.html").is_file():
         raise SystemExit("run npm run build first")
     app_port = pick_port()
