@@ -48,35 +48,16 @@ jobs:
             echo "src-tauri/gen/apple already exists, skipping init"
           fi
 
-      # xcodebuild is called directly below, so beforeBuildCommand never runs.
+      # xcodebuild must not be called directly: the generated project's Rust
+      # phase reads .tauri/cli-options-server.json, which only the CLI writes.
       - name: Build frontend
         run: npm run build
 
       - name: Build unsigned app
-        working-directory: src-tauri/gen/apple
         run: |
           set -euo pipefail
-          PROJECT=$(ls -d ./*.xcodeproj | head -n1)
-          SCHEME=$(xcodebuild -list -project "$PROJECT" -json | jq -r '.project.schemes[0] // empty')
-          if [ -n "$SCHEME" ]; then
-            echo "project=$PROJECT scheme=$SCHEME"
-            SELECT=(-scheme "$SCHEME")
-          else
-            TARGET=$(xcodebuild -list -project "$PROJECT" -json | jq -r '.project.targets[0]')
-            echo "project=$PROJECT has no scheme, building target $TARGET"
-            SELECT=(-target "$TARGET")
-          fi
-          xcodebuild \
-            -project "$PROJECT" \
-            "${SELECT[@]}" \
-            -configuration release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
+          npm run tauri ios build -- \
+            --no-sign --ci --build-number "${BUILD_NUMBER}"
 
       - name: Stamp build number and package unsigned IPA
         run: |
