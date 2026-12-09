@@ -13,8 +13,10 @@ type Props = {
   onNewChat: () => void;
   onRail: (side: "planner" | "coder") => void;
   onVault: () => void;
+  onWorkspace: () => void;
+  onModels: () => void;
+  onWebuiSettings: () => void;
   onSettings: () => void;
-  onOpenWebui: () => void;
 };
 
 /** Short label for a provider id.*/
@@ -45,8 +47,10 @@ const ICONS = {
   planner: "M4 6h16M4 12h10M4 18h13",
   coder: "M9 6L3 12l6 6M15 6l6 6-6 6",
   vault: "M4 5h7l2 2h7v12H4z",
+  workspace: "M4 5h5l2 2h9v12H4zM8 11h8M8 15h5",
+  models: "M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM4 7.5l8 4.5 8-4.5M12 12v9",
   gear: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 12a7 7 0 0 0-.1-1l2-1.5-2-3.4-2.3 1a7 7 0 0 0-1.7-1L14.6 3h-4l-.3 2.6a7 7 0 0 0-1.7 1l-2.3-1-2 3.4L6 11a7 7 0 0 0 0 2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 1.7 1l.3 2.6h4l.3-2.6a7 7 0 0 0 1.7-1l2.3 1 2-3.4-2-1.5c.1-.3.1-.7.1-1z",
-  web: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c2.5 2.4 3.8 5.6 3.8 9S14.5 18.6 12 21c-2.5-2.4-3.8-5.6-3.8-9S9.5 5.4 12 3z",
+  sliders: "M4 7h9M17 7h3M4 17h3M11 17h9M7 4v6M17 14v6",
 };
 
 function Dot({ color, pulse }: { color: string; pulse?: boolean }) {
@@ -119,7 +123,9 @@ export default function Header(p: Props) {
                 {item("Planner", ICONS.planner, () => p.onRail("planner"))}
                 {item("Coders", ICONS.coder, () => p.onRail("coder"))}
                 {item("Vault", ICONS.vault, p.onVault)}
-                {item("Open Hermes WebUI", ICONS.web, p.onOpenWebui)}
+                {item("Workspace", ICONS.workspace, p.onWorkspace)}
+                {item("Models", ICONS.models, p.onModels)}
+                {item("Hermes settings", ICONS.sliders, p.onWebuiSettings)}
                 <div className="my-1 h-px bg-white/10" />
                 {item("Settings", ICONS.gear, p.onSettings)}
               </div>
