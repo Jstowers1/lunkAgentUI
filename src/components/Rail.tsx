@@ -46,25 +46,47 @@ function Dot({ color, pulse }: { color: string; pulse?: boolean }) {
   );
 }
 
+function Chevron({ dir }: { dir: "left" | "right" }) {
+  return (
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d={dir === "left" ? "M15 6l-6 6 6 6" : "M9 6l6 6-6 6"} />
+    </svg>
+  );
+}
+
 /** Status light sits above the panel title, as asked.*/
 function PanelHead({
   status,
   title,
   note,
+  side,
   onClose,
   onMaximize,
+  onCollapse,
 }: {
   status: string;
   title: string;
   note?: string;
+  side: Side;
   onClose: () => void;
   onMaximize: () => void;
+  onCollapse: () => void;
 }) {
   return (
     <div className="shrink-0 border-b border-white/10 px-3 pb-2 pt-3">
       <div className="flex items-center justify-between">
         <Dot color={colorFor(status)} pulse={status === "running"} />
         <div className="flex items-center gap-1">
+          <button
+            onClick={onCollapse}
+            title={`Collapse ${title} rail`}
+            aria-label={`Collapse ${title} rail`}
+            aria-expanded={true}
+            className="rail-toggle rounded-md p-1 text-mute hover:bg-white/10 hover:text-fg"
+          >
+            <Chevron dir={side === "planner" ? "left" : "right"} />
+          </button>
           <button
             onClick={onMaximize}
             title="Open in the main pane"
@@ -141,20 +163,87 @@ export default function Rail({
   onSteer,
 }: Props) {
   const [note, setNote] = useState("");
+  const [expanded, setExpanded] = useState(false);
   const agents = state?.agents || [];
   const plan = state?.plan;
   const active = agents.filter((a) => a.status === "running").length;
+  const label = side === "planner" ? "Planner" : "Coders";
+  const status = side === "planner" ? plannerStatus(state) : coderStatus(state);
+  const count = side === "planner" ? plan?.tasks.length || 0 : agents.length;
+
+  if (!expanded) {
+    return (
+      <div
+        className="rail rail-compact glass flex h-full shrink-0 flex-col items-center overflow-hidden border-y-0 py-3"
+        data-rail={side}
+        data-expanded="false"
+      >
+        <Dot color={colorFor(status)} pulse={status === "running"} />
+        <button
+          onClick={() => setExpanded(true)}
+          title={`Expand ${label} rail`}
+          aria-label={`Expand ${label} rail`}
+          aria-expanded={false}
+          className="rail-toggle mt-2 rounded-md p-1 text-mute hover:bg-white/10 hover:text-fg"
+        >
+          <Chevron dir={side === "planner" ? "right" : "left"} />
+        </button>
+        <button
+          onClick={() => setExpanded(true)}
+          title={`Expand ${label} rail`}
+          aria-label={`Expand ${label} rail`}
+          className="rail-letters my-auto text-mute hover:text-fg"
+        >
+          {label}
+        </button>
+        {count > 0 && (
+          <span
+            className="mb-1 rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-mute"
+            title={`${count} ${side === "planner" ? "tasks" : "agents"}`}
+          >
+            {count}
+          </span>
+        )}
+        <button
+          onClick={onMaximize}
+          title={`Show ${label} in the main pane`}
+          className="rounded-md p-1 text-mute hover:bg-white/10 hover:text-fg"
+        >
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
+            strokeWidth="2" strokeLinecap="round">
+            <path d="M4 9V4h5M20 15v5h-5M15 4h5v5M9 20H4v-5" />
+          </svg>
+        </button>
+        <button
+          onClick={onClose}
+          title="Close"
+          className="rounded-md p-1 text-mute hover:bg-white/10 hover:text-fg"
+        >
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
+            strokeWidth="2" strokeLinecap="round">
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </button>
+      </div>
+    );
+  }
 
   return (
-    <div className="glass flex h-full w-[300px] shrink-0 flex-col overflow-hidden border-y-0">
+    <div
+      className="rail rail-wide glass flex h-full shrink-0 flex-col overflow-hidden border-y-0"
+      data-rail={side}
+      data-expanded="true"
+    >
       {side === "planner" ? (
         <>
           <PanelHead
-            status={plannerStatus(state)}
-            title="Planner"
+            status={status}
+            title={label}
             note={transcript?.planner_model || "agy"}
+            side={side}
             onClose={onClose}
             onMaximize={onMaximize}
+            onCollapse={() => setExpanded(false)}
           />
           <div className="scroll-thin flex-1 space-y-1 overflow-y-auto px-3 pb-4">
             <Section label="Sent by Hermes">
@@ -229,11 +318,13 @@ export default function Rail({
       ) : (
         <>
           <PanelHead
-            status={coderStatus(state)}
-            title="Coders"
+            status={status}
+            title={label}
             note={`${agents.length} agent${agents.length === 1 ? "" : "s"}, ${active} active`}
+            side={side}
             onClose={onClose}
             onMaximize={onMaximize}
+            onCollapse={() => setExpanded(false)}
           />
           <div className="scroll-thin flex-1 space-y-2 overflow-y-auto px-3 pb-4 pt-3">
             {agents.length === 0 && (
