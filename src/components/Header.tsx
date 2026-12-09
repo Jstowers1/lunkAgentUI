@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { colorFor, type SessionRow, type Usage } from "../api";
+import { APP_VERSION } from "../update";
 
 type Props = {
   phase: string;
@@ -12,10 +13,12 @@ type Props = {
   onPickSession: (id: string) => void;
   onNewChat: () => void;
   onRail: (side: "planner" | "coder") => void;
+  onOrchestrator: () => void;
   onVault: () => void;
   onWorkspace: () => void;
   onModels: () => void;
   onWebuiSettings: () => void;
+  onCheckUpdates: () => void;
   onSettings: () => void;
 };
 
@@ -122,12 +125,15 @@ export default function Header(p: Props) {
               <div className="glass absolute left-0 top-11 z-20 w-56 rounded-xl p-1.5 shadow-2xl">
                 {item("Planner", ICONS.planner, () => p.onRail("planner"))}
                 {item("Coders", ICONS.coder, () => p.onRail("coder"))}
+                {item("Orchestrator", ICONS.robot, p.onOrchestrator)}
                 {item("Vault", ICONS.vault, p.onVault)}
                 {item("Workspace", ICONS.workspace, p.onWorkspace)}
                 {item("Models", ICONS.models, p.onModels)}
                 {item("Hermes settings", ICONS.sliders, p.onWebuiSettings)}
                 <div className="my-1 h-px bg-white/10" />
+                {item("Check for updates", ICONS.plus, p.onCheckUpdates)}
                 {item("Settings", ICONS.gear, p.onSettings)}
+                <p className="px-2 pb-1 pt-1.5 text-[10px] text-mute/60">LunkAgent v{APP_VERSION}</p>
               </div>
             </>
           )}

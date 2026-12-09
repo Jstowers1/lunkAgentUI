@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { Msg } from "../api";
+import type { VaultContext } from "../vault";
 import Markdown from "./Markdown";
+import { VaultContextBadge } from "./VaultContext";
 
 type Props = {
   messages: Msg[];
@@ -12,6 +14,7 @@ type Props = {
   onStop: () => void;
   model: string;
   cwd: string;
+  vaultContext?: VaultContext | null;
   error: string;
 };
 
@@ -25,6 +28,7 @@ export default function Chat({
   onStop,
   model,
   cwd,
+  vaultContext,
   error,
 }: Props) {
   const [text, setText] = useState("");
@@ -143,6 +147,7 @@ export default function Chat({
             <span className="truncate opacity-70" title={cwd}>
               {cwd || "no cwd"}
             </span>
+            <VaultContextBadge context={vaultContext ?? null} compact />
             <span className="ml-auto hidden opacity-60 sm:inline">
               Enter sends, Shift+Enter newline
             </span>
