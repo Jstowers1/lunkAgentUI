@@ -1,5 +1,8 @@
 import { useState } from "react";
 import { colorFor, type Agent, type OrchState, type Transcript } from "../api";
+import type { VaultContext } from "../vault";
+import Thinking, { latestLine } from "./Thinking";
+import VaultContextPanel from "./VaultContext";
 
 type Side = "planner" | "coder";
 
@@ -7,6 +10,7 @@ type Props = {
   side: Side;
   state: OrchState | null;
   transcript: Transcript | null;
+  vaultContext?: VaultContext | null;
   onClose: () => void;
   onOpenAgent: (index: number) => void;
   onMaximize: () => void;
@@ -126,30 +130,55 @@ function Section({ label, children }: { label: string; children: React.ReactNode
   );
 }
 
-function AgentCard({ agent, onClick }: { agent: Agent; onClick: () => void }) {
+function AgentCard({
+  agent,
+  lines,
+  onClick,
+}: {
+  agent: Agent;
+  lines: string[];
+  onClick: () => void;
+}) {
+  const output = lines.length ? lines : agent.log_tail ? [agent.log_tail] : [];
+  const preview = latestLine(output);
   return (
-    <button
-      onClick={onClick}
+    <div
       data-agent={agent.index}
-      className="group w-full rounded-xl border border-white/10 bg-white/[0.04] p-2.5 text-left transition-colors hover:border-accent/50 hover:bg-white/[0.08]"
+      className="rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition-colors hover:border-accent/50 hover:bg-white/[0.08]"
     >
-      <div className="flex items-start gap-2">
-        <span className="text-base leading-none">{cuteFor(agent.index)}</span>
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-[12px] font-semibold text-fg" title={agent.title}>
-            {agent.title || `Agent ${agent.index + 1}`}
-          </p>
-          <p className="truncate text-[10px] text-mute">{agent.branch}</p>
+      <button onClick={onClick} className="w-full text-left">
+        <div className="flex items-start gap-2">
+          <span className="text-base leading-none">{cuteFor(agent.index)}</span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[12px] font-semibold text-fg" title={agent.title}>
+              {agent.title || `Agent ${agent.index + 1}`}
+            </p>
+            <p className="truncate text-[10px] text-mute">{agent.branch}</p>
+          </div>
+          <Dot color={colorFor(agent.status)} pulse={agent.status === "running"} />
         </div>
-        <Dot color={colorFor(agent.status)} pulse={agent.status === "running"} />
+        <div className="mt-2 flex items-center gap-2 text-[10px] text-mute">
+          <span className="rounded-full bg-white/10 px-1.5 py-0.5 uppercase tracking-wide">
+            {agent.status}
+          </span>
+          <span className="truncate">model {agent.model}</span>
+        </div>
+        {preview && (
+          <p className="mt-1.5 line-clamp-2 break-words text-[10px] leading-snug text-fg/55" title={preview}>
+            {preview}
+          </p>
+        )}
+      </button>
+      <div className="mt-2">
+        <Thinking
+          title={`Agent ${agent.index + 1} thinking`}
+          lines={output}
+          live={agent.status === "running"}
+          empty="No output yet."
+          compact
+        />
       </div>
-      <div className="mt-2 flex items-center gap-2 text-[10px] text-mute">
-        <span className="rounded-full bg-white/10 px-1.5 py-0.5 uppercase tracking-wide">
-          {agent.status}
-        </span>
-        <span className="truncate">model {agent.model}</span>
-      </div>
-    </button>
+    </div>
   );
 }
 
@@ -157,6 +186,7 @@ export default function Rail({
   side,
   state,
   transcript,
+  vaultContext,
   onClose,
   onOpenAgent,
   onMaximize,
@@ -251,10 +281,27 @@ export default function Rail({
                 {transcript?.job?.prompt || "Nothing sent yet."}
               </p>
             </Section>
-            <Section label={`${transcript?.planner_model || "agy"} output`}>
-              <pre className="scroll-thin max-h-72 overflow-auto whitespace-pre-wrap rounded-lg bg-black/25 p-2 text-[11px] leading-snug text-fg/70">
-                {(transcript?.planner || []).join("\n") || "No output yet."}
-              </pre>
+            <Section label="Vault context">
+              <VaultContextPanel context={vaultContext ?? null} compact />
+            </Section>
+            <Section label={`${transcript?.planner_model || "agy"} thinking`}>
+              <Thinking
+                title="Planner thinking process"
+                lines={transcript?.planner || []}
+                live={state?.phase === "orchestrator"}
+                defaultOpen
+                empty="No planner output yet."
+                compact
+              />
+            </Section>
+            <Section label="Orchestrator thinking">
+              <Thinking
+                title="Orchestrator thinking process"
+                lines={transcript?.notes || []}
+                live={["orchestrator", "worker", "validator"].includes(state?.phase || "")}
+                empty="No orchestrator notes yet."
+                compact
+              />
             </Section>
             {plan && (
               <Section label="Tasks">
@@ -332,9 +379,17 @@ export default function Rail({
                 No worker started. Send a prompt with Smart on.
               </p>
             )}
-            {agents.map((a) => (
-              <AgentCard key={a.index} agent={a} onClick={() => onOpenAgent(a.index)} />
-            ))}
+            {agents.map((a) => {
+              const full = transcript?.agents?.find((row) => row.index === a.index);
+              return (
+                <AgentCard
+                  key={a.index}
+                  agent={a}
+                  lines={full?.lines || a.lines || []}
+                  onClick={() => onOpenAgent(a.index)}
+                />
+              );
+            })}
           </div>
         </>
       )}

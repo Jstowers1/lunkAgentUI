@@ -20,15 +20,26 @@ import Rail from "./components/Rail";
 import Models from "./components/Models";
 import Settings from "./components/Settings";
 import Setup from "./components/Setup";
-import { AgentView, PlannerView, VaultView } from "./components/Views";
+import UpdatePopup from "./components/UpdatePopup";
+import { AgentView, OrchestratorView, PlannerView, VaultView } from "./components/Views";
 import WebUISettings from "./components/WebUISettings";
 import Workspace from "./components/Workspace";
+import {
+  APP_VERSION,
+  REPO_URL,
+  checkForUpdate,
+  dismissUpdate,
+  updateIsDismissed,
+  type AvailableUpdate,
+} from "./update";
+import { vaultContextFor, type VaultContext } from "./vault";
 
 const SESSION_KEY = "lunkagent.session";
 
 type View =
   | { kind: "chat" }
   | { kind: "planner" }
+  | { kind: "orchestrator" }
   | { kind: "agent"; index: number }
   | { kind: "vault" }
   | { kind: "workspace" }
@@ -61,6 +72,15 @@ export default function App() {
   const [state, setState] = useState<OrchState | null>(null);
   const [transcript, setTranscript] = useState<Transcript | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
+  const [vaultContext, setVaultContext] = useState<VaultContext | null>(null);
+  const [vaultRefresh, setVaultRefresh] = useState(0);
+  const [vaultTarget, setVaultTarget] = useState("");
+  const [update, setUpdate] = useState<AvailableUpdate | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState("");
+  const [updateError, setUpdateError] = useState("");
+  const [notice, setNotice] = useState("");
+  const updateCheck = useRef(0);
   //Wide screens hold both rails; a tall narrow one opens them on demand
   const wide = () => typeof window !== "undefined" && window.innerWidth >= 1100;
   const [rail, setRail] = useState<{ planner: boolean; coder: boolean }>(() => ({
@@ -147,6 +167,76 @@ export default function App() {
     };
   }, [cfg.server]);
 
+  /*The planner prompt gets one vault note; show exactly which page.*/
+  const activeCwd = state?.job?.cwd || cwd;
+  useEffect(() => {
+    if (!cfg.server) {
+      setVaultContext(null);
+      return;
+    }
+    let alive = true;
+    orchApi
+      .vaultTree(cfg.server)
+      .then((result) => {
+        if (!alive) return;
+        setVaultContext(
+          vaultContextFor(
+            result.files,
+            activeCwd,
+            result.root,
+            result.ok ? undefined : result.reason,
+          ),
+        );
+      })
+      .catch((e) => {
+        if (alive) setVaultContext(vaultContextFor(undefined, activeCwd, undefined, String(e)));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [cfg.server, activeCwd, vaultRefresh]);
+
+  /*Check the published package version on launch, on focus, and manually.*/
+  const checkUpdates = useCallback(async (manual = false) => {
+    const now = Date.now();
+    if (!manual && now - updateCheck.current < 5 * 60 * 1000) return;
+    updateCheck.current = now;
+    try {
+      const found = await checkForUpdate();
+      if (found && !updateIsDismissed(found.version)) {
+        setUpdate(found);
+        setUpdateStatus("");
+        setUpdateError("");
+        if (manual) setNotice("");
+      } else {
+        setUpdate(null);
+        if (manual) setNotice(`LunkAgent is up to date (v${APP_VERSION}).`);
+      }
+    } catch {
+      if (manual) setNotice("Could not reach the update server.");
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void checkUpdates(false), 1200);
+    const interval = window.setInterval(() => void checkUpdates(false), 6 * 60 * 60 * 1000);
+    const onFocus = () => {
+      if (document.visibilityState === "visible") void checkUpdates(false);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [checkUpdates]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
   /*Load the open chat: messages, then the session list.*/
   useEffect(() => {
     if (!cfg.server) return;
@@ -186,11 +276,10 @@ export default function App() {
     };
   }, [cfg.server, sessionId, refreshSessions]);
 
-  /*Fetch the full job transcript when a rail or a detail view is open.*/
+  /*Keep the full transcript fresh while a job runs, even when no rail is open.
+    The rails and agent cards read their live thinking lines from it.*/
   useEffect(() => {
     if (!cfg.server || !sessionId) return;
-    const open = rail.planner || rail.coder || view.kind !== "chat";
-    if (!open) return;
     const stamp = state?.last_event_id ?? 0;
     if (stamp === seenEvent.current) return;
     seenEvent.current = stamp;
@@ -200,7 +289,7 @@ export default function App() {
       .catch(() => {
         /* no job for this chat yet */
       });
-  }, [cfg.server, sessionId, rail, view.kind, state?.last_event_id]);
+  }, [cfg.server, sessionId, state?.last_event_id]);
 
   /*A finished smart run leaves a short report in the chat.*/
   useEffect(() => {
@@ -234,6 +323,67 @@ export default function App() {
     },
     [cfg.server, sessionId],
   );
+
+  const dismissUpdatePopup = useCallback(() => {
+    if (update) dismissUpdate(update.version);
+    setUpdate(null);
+    setUpdateBusy(false);
+    setUpdateStatus("");
+    setUpdateError("");
+  }, [update]);
+
+  const runUpdate = useCallback(async () => {
+    if (!update) return;
+    setUpdateBusy(true);
+    setUpdateStatus("");
+    setUpdateError("");
+    try {
+      //A host that exposes an update endpoint can pull and restart for us.
+      const result = cfg.server
+        ? await orchApi.update(cfg.server, {
+            version: update.version,
+            current_version: update.currentVersion,
+          }).catch(() => null)
+        : null;
+      if (result?.ok) {
+        setUpdateStatus(
+          result.restart === false
+            ? "Update downloaded. Reload when you are ready."
+            : "Update downloaded. Restarting…",
+        );
+        if (result.restart !== false) {
+          window.setTimeout(() => window.location.reload(), 1200);
+        }
+        return;
+      }
+
+      //Browser installs cannot pull a git checkout. Open the installer page.
+      const url = result?.url || update.url || REPO_URL;
+      let opened = false;
+      try {
+        const opener = await import("@tauri-apps/plugin-opener");
+        await opener.openUrl(url);
+        opened = true;
+      } catch {
+        /* not in Tauri, or the opener is unavailable */
+      }
+      if (!opened) opened = !!window.open(url, "_blank", "noopener,noreferrer");
+      setUpdateStatus(
+        opened
+          ? "Opened the update page. Run the installer, then reload this app."
+          : `Update page: ${url}`,
+      );
+    } catch (e) {
+      setUpdateError(String(e));
+    } finally {
+      setUpdateBusy(false);
+    }
+  }, [cfg.server, update]);
+
+  const openVaultPage = useCallback((path: string) => {
+    setVaultTarget(path);
+    setView({ kind: "vault" });
+  }, []);
 
   const send = useCallback(
     async (text: string): Promise<boolean> => {
@@ -390,6 +540,7 @@ export default function App() {
       side={side}
       state={state}
       transcript={transcript}
+      vaultContext={vaultContext}
       onClose={() => setRail((r) => ({ ...r, [side]: false }))}
       onOpenAgent={(index) => setView({ kind: "agent", index })}
       onMaximize={() => setView(side === "planner" ? { kind: "planner" } : { kind: "chat" })}
@@ -414,10 +565,15 @@ export default function App() {
           setRail((r) => ({ ...r, [side]: !r[side] }));
           setView({ kind: "chat" });
         }}
-        onVault={() => setView({ kind: "vault" })}
+        onOrchestrator={() => setView({ kind: "orchestrator" })}
+        onVault={() => {
+          setVaultTarget("");
+          setView({ kind: "vault" });
+        }}
         onWorkspace={() => setView({ kind: "workspace" })}
         onModels={() => setView({ kind: "models" })}
         onWebuiSettings={() => setView({ kind: "webui-settings" })}
+        onCheckUpdates={() => void checkUpdates(true)}
         onSettings={() => setSettingsOpen(true)}
       />
 
@@ -439,21 +595,44 @@ export default function App() {
               onStop={() => void stop()}
               model={model}
               cwd={state?.job?.cwd || cwd}
+              vaultContext={vaultContext}
               error={error}
             />
           )}
           {view.kind === "planner" && (
-            <PlannerView transcript={transcript} onBack={() => setView({ kind: "chat" })} />
+            <PlannerView
+              transcript={transcript}
+              state={state}
+              vaultContext={vaultContext}
+              onOpenVaultPage={openVaultPage}
+              onBack={() => setView({ kind: "chat" })}
+            />
+          )}
+          {view.kind === "orchestrator" && (
+            <OrchestratorView
+              state={state}
+              transcript={transcript}
+              vaultContext={vaultContext}
+              onOpenVaultPage={openVaultPage}
+              onBack={() => setView({ kind: "chat" })}
+            />
           )}
           {view.kind === "agent" && (
             <AgentView
               agent={agent}
               transcript={transcript}
+              vaultContext={vaultContext}
+              onOpenVaultPage={openVaultPage}
               onBack={() => setView({ kind: "chat" })}
             />
           )}
           {view.kind === "vault" && (
-            <VaultView server={cfg.server} onBack={() => setView({ kind: "chat" })} />
+            <VaultView
+              server={cfg.server}
+              initialPath={vaultTarget}
+              onChanged={() => setVaultRefresh((value) => value + 1)}
+              onBack={() => setView({ kind: "chat" })}
+            />
           )}
           {view.kind === "workspace" && (
             <Workspace
@@ -510,6 +689,26 @@ export default function App() {
             setCfg(next);
           }}
         />
+      )}
+
+      {update && (
+        <UpdatePopup
+          update={update}
+          busy={updateBusy}
+          status={updateStatus}
+          error={updateError}
+          onDismiss={dismissUpdatePopup}
+          onUpdate={() => void runUpdate()}
+        />
+      )}
+
+      {notice && (
+        <div
+          role="status"
+          className="glass fixed bottom-3 left-1/2 z-50 -translate-x-1/2 rounded-xl px-3 py-2 text-[11px] text-fg shadow-2xl"
+        >
+          {notice}
+        </div>
       )}
     </div>
   );

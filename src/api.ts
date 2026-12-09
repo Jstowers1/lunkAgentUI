@@ -265,7 +265,12 @@ export const orch = {
     q.set("path", path);
     return req(`${base}/api/v1/files/read?${q.toString()}`);
   },
-  vaultTree(base: string): Promise<{ ok: boolean; files?: string[]; root?: string }> {
+  vaultTree(base: string): Promise<{
+    ok: boolean;
+    files?: string[];
+    root?: string;
+    reason?: string;
+  }> {
     return req(`${base}/api/v1/vault`);
   },
   vaultFile(base: string, path: string): Promise<{ ok: boolean; text?: string }> {
@@ -279,6 +284,18 @@ export const orch = {
   },
   steer(base: string, sid: string, note: string): Promise<{ ok: boolean; reason?: string }> {
     return post(`${base}/api/v1/steer`, { session_id: sid, note });
+  },
+  /*Optional host updater. Browsers fall back to the installer page.*/
+  update(
+    base: string,
+    body: { version: string; current_version: string },
+  ): Promise<{
+    ok: boolean;
+    reason?: string;
+    restart?: boolean;
+    url?: string;
+  }> {
+    return post(`${base}/api/v1/update`, body);
   },
 };
 
