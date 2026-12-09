@@ -1,44 +1,83 @@
 #!/usr/bin/env bash
-#LunkAgent 2.0 installer. One command sets up the backend, the pi harness,
-#and the desktop app. Re-run it to update.
+#LunkAgent installer.
+#  ./install.sh           full stack on this machine: frontend, backend service, app
+#  ./install.sh --client  the desktop app only, for a PC that talks to a host
 set -euo pipefail
 
-BRANCH="${LUNKAGENT_BRANCH:-feat/lunkagent-2.0}"
+MODE=host
+case "${1:-}" in
+  --client|client) MODE=client ;;
+  --host|host|"") MODE=host ;;
+  *) echo "usage: $0 [--host|--client]"; exit 2 ;;
+esac
+
+BRANCH="${LUNKAGENT_BRANCH:-main}"
 REPO="https://github.com/Jstowers1/lunkAgent.git"
 DIR="${LUNKAGENT_DIR:-$HOME/.local/share/lunkAgent}"
 ENVFILE="$HOME/.config/lunkagent/env"
+OPT="$HOME/.local/opt/lunkagent"
 
 say() { printf '\n== %s\n' "$1"; }
-need() { command -v "$1" >/dev/null || { echo "missing: $1"; MISSING=1; }; }
+
+#A checkout next to this script wins over the shared install dir
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[ -f "$SRC/src-tauri/tauri.conf.json" ] && DIR="$SRC"
+
+say "Desktop app"
+pkill -x lunkagent 2>/dev/null || true
+if command -v cargo >/dev/null; then
+  #Local toolchain: build the window here.
+  (cd "$DIR" && npm install --no-audit --no-fund && npm run tauri build)
+  rm -rf "$OPT/usr"; mkdir -p "$OPT/usr/bin"
+  install -m755 "$DIR/src-tauri/target/release/lunkagent" "$OPT/usr/bin/lunkagent"
+elif command -v gh >/dev/null; then
+  #No toolchain: take the deb the CI already built for this branch.
+  TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+  gh run download -R Jstowers1/lunkAgentUI -n LunkAgent-linux -D "$TMP" \
+    || { echo "no CI build to download. Install gh and log in, or build on a host with cargo."; exit 1; }
+  rm -rf "$OPT/usr"; mkdir -p "$OPT"
+  dpkg -x "$TMP"/deb/*.deb "$OPT"
+else
+  echo "Need cargo or gh to get the app binary."
+  echo "  Arch:   sudo pacman -S rust cargo gh   then gh auth login"
+  echo "  Debian: sudo apt install cargo gh"
+  exit 1
+fi
+
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
+         "$HOME/.local/share/icons/hicolor/scalable/apps"
+ln -sf "$OPT/usr/bin/lunkagent" "$HOME/.local/bin/lunkagent"
+cp "$DIR/dev.lunkman.LunkAgent.desktop" "$HOME/.local/share/applications/"
+cp "$DIR/icons/lunkagent.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/lunkagent.svg"
+gtk-update-icon-cache "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+
+if [ "$MODE" = client ]; then
+  cat <<EOF
+
+Done. The app is installed.
+  Start it:  lunkagent
+  Point it at the host address on the setup screen, for example http://host:8788
+EOF
+  exit 0
+fi
 
 MISSING=0
-say "Checking tools"
-need git; need node; need npm; need python3; need tailscale; need pi
-
+say "Checking host tools"
+for t in git node npm python3 pi; do
+  command -v "$t" >/dev/null || { echo "missing: $t"; MISSING=1; }
+done
 if [ "$MISSING" = 1 ]; then
   cat <<'EOF'
 Install what is missing, then run this again.
 
-  Arch:   sudo pacman -S git nodejs npm python tailscale
+  Arch:   sudo pacman -S git nodejs npm python
           curl -fsSL https://pi.sh/install | bash      # the pi harness
-  Debian: sudo apt install git nodejs npm python3 tailscale
+  Debian: sudo apt install git nodejs npm python3
           curl -fsSL https://pi.sh/install | bash
 
-For the desktop binary only (not needed for the backend):
-
-  Arch:   sudo pacman -S rust webkit2gtk-4.1 gtk3 libappindicator-gtk3
-  Debian: sudo apt install cargo libwebkit2gtk-4.1-dev libgtk-3-dev \
-                       libayatana-appindicator3-dev
+Only need the app on this machine? Run: ./install.sh --client
 EOF
   exit 1
-fi
-
-say "Fetching $BRANCH"
-if [ -d "$DIR/.git" ]; then
-  git -C "$DIR" fetch -q origin "$BRANCH"
-  git -C "$DIR" checkout -q -B "$BRANCH" "origin/$BRANCH"
-else
-  git clone -q -b "$BRANCH" "$REPO" "$DIR"
 fi
 
 say "The DR key"
@@ -58,14 +97,17 @@ fi
 
 say "Teaching pi about deeprelay"
 python3 - "$ENVFILE" <<'PY'
-import json, os, pathlib, sys
-key_file = pathlib.Path(sys.argv[1])
+import json, pathlib, sys
+key = ""
+for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    if line.startswith("DEEPRELAY_API_KEY="):
+        key = line.split("=", 1)[1].strip()
 models = {
     "providers": {
         "deeprelay": {
             "baseUrl": "https://api.deeprelay.ai/v1",
             "api": "openai-completions",
-            "apiKey": "$DEEPRELAY_API_KEY",
+            "apiKey": key,
             "compat": {"supportsDeveloperRole": False},
             "models": [{"id": "deepseek-v4.1-flash",
                         "contextWindow": 200000, "maxTokens": 32000}],
@@ -77,11 +119,6 @@ p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(json.dumps(models, indent=2) + "\n")
 print("wrote", p)
 PY
-
-say "Building the frontend"
-cd "$DIR"
-npm install --no-audit --no-fund
-npm run build
 
 say "Installing the backend service"
 IP="$(tailscale ip -4 2>/dev/null | head -1)"; IP="${IP:-127.0.0.1}"
@@ -104,20 +141,6 @@ for i in $(seq 1 20); do
   [ "$i" = 20 ] && { echo "backend did not answer, see:"; \
     journalctl --user -u lunkagent-orchestrator.service -n 20 --no-pager; exit 1; }
 done
-
-say "Desktop binary"
-if command -v cargo >/dev/null; then
-  npm run tauri build
-  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
-  install -m755 "$DIR/src-tauri/target/release/lunkagent" "$HOME/.local/bin/lunkagent"
-  cp "$DIR/dev.lunkman.LunkAgent.desktop" "$HOME/.local/share/applications/"
-  mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps"
-  cp "$DIR/icons/lunkagent.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/lunkagent.svg"
-  gtk-update-icon-cache "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
-  echo "installed: lunkagent"
-else
-  echo "cargo not found, skipped. Run 'npm run tauri dev' in $DIR for now."
-fi
 
 cat <<EOF
 

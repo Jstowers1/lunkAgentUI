@@ -70,9 +70,15 @@ export default function App() {
   const streamIdRef = useRef("");
   const prevPhase = useRef("");
   const seenEvent = useRef(-1);
+  const touched = useRef(false);
 
   useEffect(() => {
-    const onResize = () => setNarrow(window.innerWidth < 1100);
+    const onResize = () => {
+      const nowWide = window.innerWidth >= 1100;
+      setNarrow(!nowWide);
+      //A window that paints narrow first must still open its rails once it grows
+      if (nowWide && !touched.current) setRail({ planner: true, coder: true });
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -396,6 +402,7 @@ export default function App() {
         onPickSession={pickSession}
         onNewChat={() => void newChat()}
         onRail={(side) => {
+          touched.current = true;
           setRail((r) => ({ ...r, [side]: !r[side] }));
           setView({ kind: "chat" });
         }}
