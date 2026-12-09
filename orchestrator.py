@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -15,9 +16,10 @@ import subprocess
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
@@ -42,6 +44,25 @@ VAULT = os.environ.get("ORCH_VAULT") or ""
 REPO = Path(__file__).resolve().parent
 ACTIVE_CWD = os.environ.get("ORCH_WORKSPACE") or os.environ.get("ORCH_CWD") or ""
 NTFY = os.environ.get("NTFY_TOPIC", "")
+#Agent ids keep the planner (-1) separate from orchestrator reasoning (-2).
+PLANNER_AGENT = -1
+ORCH_AGENT = -2
+#Context is deliberately generous. These are safety valves, not UI clipping.
+CONTEXT_HISTORY_LIMIT = int(os.environ.get("ORCH_CONTEXT_HISTORY", "40"))
+CONTEXT_MESSAGE_CHARS = int(os.environ.get("ORCH_CONTEXT_MESSAGE_CHARS", "12000"))
+CONTEXT_PAGE_CHARS = int(os.environ.get("ORCH_CONTEXT_PAGE_CHARS", "60000"))
+VAULT_PAGE_LIMIT = int(os.environ.get("ORCH_VAULT_PAGES", "10"))
+VAULT_PAGE_LIST_LIMIT = int(os.environ.get("ORCH_VAULT_LIST_LIMIT", "2000"))
+REPO_LIST_LIMIT = int(os.environ.get("ORCH_REPO_LIST_LIMIT", "2000"))
+UPDATE_TIMEOUT = float(os.environ.get("ORCH_UPDATE_TIMEOUT", "4"))
+UPDATE_CACHE_TTL = float(os.environ.get("ORCH_UPDATE_CACHE_TTL", "0"))
+#Compatibility names used by the original desktop update banner.
+GITHUB_HTTPS = os.environ.get(
+    "ORCH_GITHUB_HTTPS", "https://github.com/Jstowers1/lunkAgent.git")
+GITHUB_API = os.environ.get(
+    "ORCH_GITHUB_API_URL",
+    "https://api.github.com/repos/Jstowers1/lunkAgent/commits/main")
+_DEFAULT_GITHUB_API = GITHUB_API
 #The app talks only to this service; WebUI calls are proxied under /webui/
 def _webui_base():
     env = os.environ.get("ORCH_WEBUI")
@@ -236,6 +257,10 @@ def _config_response():
     out["settings"] = values
     out["options"] = values
     out["config"] = values
+    #The update popup often reads config first; expose the local side here.
+    out["version"] = _read_version()
+    out["current_version"] = out["version"]
+    out["app_version"] = out["version"]
     if settings.get("reason"):
         out["reason"] = settings["reason"]
     if settings.get("source"):
@@ -741,7 +766,9 @@ def save_snapshot(job, snap):
         pass  # a snapshot is a convenience; never fail a job for it
 
 PLAN_TEMPLATE = """You are the planner. Do not read, edit, create, or delete any file.
-Reply with one JSON object and no other text:
+The orchestrator has already synthesised the conversation, repository state,
+relevant vault pages, and constraints below. Use that package instead of a raw
+prompt dump. Reply with one JSON object and no other text:
 {"summary": str, "tasks": [{"title": str, "brief": str}], "verify": [str]}
 Use a separate task for each part that changes a separate file.
 Write every brief with paths relative to the repository root. Each worker
@@ -750,10 +777,6 @@ Verify holds at most 2 shell commands. They run in the repository root after
 the merge. Use the repository's own test entry point and never a runner you
 infer: a plain assert script runs as "python3 test_x.py". Do not add pytest.
 
-Repository files:
-%s
-
-Task:
 %s"""
 
 REPAIR_NOTE = """
@@ -761,14 +784,24 @@ REPAIR_NOTE = """
 The tree already holds the other tasks, merged. Keep that work. Your earlier
 run conflicted with it. Make the smallest edit that finishes your task."""
 
-def repo_listing(repo, limit=40):
+def repo_listing(repo, limit=None):
     """File names give the planner enough to pick a test runner."""
+    if limit is None:
+        limit = REPO_LIST_LIMIT
     out = []
-    for p in sorted(Path(repo).rglob("*")):
-        if ".git" in p.parts or ".worktrees" in p.parts or not p.is_file():
+    skip = {".git", ".worktrees", "__pycache__", "node_modules", "dist"}
+    root = Path(repo)
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
             continue
-        out.append(str(p.relative_to(repo)))
-        if len(out) >= limit:
+        try:
+            rel = p.relative_to(root)
+        except ValueError:
+            continue
+        if skip & set(rel.parts):
+            continue
+        out.append(rel.as_posix())
+        if limit and len(out) >= limit:
             break
     return "\n".join(out) or "(empty)"
 
@@ -798,6 +831,363 @@ def is_git(cwd):
     except OSError:
         return False
 
+
+#Version and update checks. The desktop update popup reads this through the
+#service, so a failed network call must never look like an available update.
+_UPDATE_LOCK = threading.Lock()
+_UPDATE_CACHE = {"at": 0.0, "repo": "", "data": None}
+_VERSION_PART = re.compile(r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?"
+                           r"(?:-([0-9A-Za-z.-]+))?"
+                           r"(?:\+([0-9A-Za-z.-]+))?")
+
+
+def _read_version(repo=REPO):
+    """The version shipped in this checkout, with an env override for tests."""
+    override = os.environ.get("LUNKAGENT_VERSION") or os.environ.get("ORCH_VERSION")
+    if override and str(override).strip():
+        return str(override).strip()
+    repo = Path(repo)
+    candidates = (
+        (repo / "package.json", ("version",)),
+        (repo / "src-tauri" / "tauri.conf.json", ("version",)),
+        (repo / "src-tauri" / "Cargo.toml", ("package",)),
+    )
+    for path, keys in candidates:
+        try:
+            raw = path.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if path.suffix == ".json":
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                value = data.get("version")
+                if value:
+                    return str(value).strip()
+        elif path.suffix == ".toml":
+            match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', raw)
+            if match:
+                return match.group(1).strip()
+    return "0.0.0"
+
+
+def current_version(repo=REPO):
+    return _read_version(repo)
+
+
+def _version_key(value):
+    """A comparable tuple, or None when the text is not a version."""
+    text = str(value or "").strip()
+    match = _VERSION_PART.match(text)
+    if not match:
+        return None
+    nums = tuple(int(part or 0) for part in match.group(1, 2, 3))
+    pre = match.group(4)
+    #A prerelease sorts before the matching final release; build metadata
+    #does not change precedence.
+    if pre:
+        bits = tuple((0, int(p)) if p.isdigit() else (1, p.lower())
+                     for p in re.split(r"[.-]", pre))
+        return nums + (0, bits)
+    return nums + (1, ())
+
+
+def compare_versions(left, right):
+    """-1, 0, 1 when both parse; None when either side is not a version."""
+    a, b = _version_key(left), _version_key(right)
+    if a is None or b is None:
+        return None
+    return (a > b) - (a < b)
+
+
+def _github_slug(repo=REPO):
+    """owner/repo from origin, or the public project as a fallback."""
+    configured = str(os.environ.get("ORCH_UPDATE_REPO") or "").strip()
+    if configured:
+        return configured.strip("/")
+    try:
+        remote = git(repo, "remote", "get-url", "origin").stdout.strip()
+    except OSError:
+        remote = ""
+    match = re.search(r"github\.com[/:]([^/\s]+/[^/\s]+?)(?:\.git)?$", remote)
+    if match:
+        return match.group(1)
+    if re.match(r"^[\w.-]+/[\w.-]+$", remote):
+        return remote
+    return "Jstowers1/lunkAgent"
+
+
+def _http_json(url, timeout=UPDATE_TIMEOUT, headers=None):
+    """GET JSON (or plain text) and return (data, error) without raising."""
+    request_headers = {
+        "Accept": "application/vnd.github+json, application/json",
+        "User-Agent": "lunkagent-orchestrator",
+    }
+    request_headers.update(headers or {})
+    req = Request(url, headers=request_headers)
+    try:
+        with urlopen(req, timeout=timeout) as res:
+            raw = res.read()
+    except HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "replace")
+        except OSError:
+            detail = ""
+        try:
+            parsed = json.loads(detail)
+            detail = (parsed.get("message") or parsed.get("error")
+                      if isinstance(parsed, dict) else detail)
+        except ValueError:
+            pass
+        return None, f"http {exc.code}: {str(detail or exc.reason)[:240]}"
+    except (OSError, ValueError) as exc:
+        return None, str(exc)[:240]
+    text = raw.decode("utf-8", "replace").strip()
+    if not text:
+        return None, "empty answer"
+    try:
+        return json.loads(text), ""
+    except ValueError:
+        return text, ""
+
+
+def _tag_candidates(data):
+    """Pull version-looking tags out of the common GitHub payloads."""
+    out = []
+    if isinstance(data, str):
+        value = data.strip().strip('"')
+        if value:
+            out.append(value)
+    elif isinstance(data, list):
+        for row in data:
+            out.extend(_tag_candidates(row))
+    elif isinstance(data, dict):
+        for key in ("tag_name", "latest_version", "latest", "version",
+                    "current_version", "name"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                out.append(value.strip())
+        for key in ("releases", "tags", "data", "result"):
+            nested = data.get(key)
+            if isinstance(nested, (list, dict, str)):
+                out.extend(_tag_candidates(nested))
+    return out
+
+
+def _remote_version(repo=REPO):
+    """The newest remote tag/version, or ('', reason) on any failure."""
+    override = str(os.environ.get("ORCH_UPDATE_URL") or "").strip()
+    api = str(os.environ.get("ORCH_GITHUB_API")
+              or os.environ.get("ORCH_UPDATE_API")
+              or "https://api.github.com").rstrip("/")
+    if override:
+        urls = [override]
+    else:
+        slug = _github_slug(repo)
+        urls = [f"{api}/repos/{slug}/releases/latest",
+                f"{api}/repos/{slug}/tags?per_page=100"]
+    errors = []
+    versions = []
+    for index, url in enumerate(urls):
+        data, err = _http_json(url)
+        if err:
+            errors.append(err)
+            #Only a missing release endpoint is worth falling back to tags.
+            if index == 0 and "404" not in err and "not found" not in err.lower():
+                break
+            continue
+        versions.extend(_tag_candidates(data))
+        #The release answer is authoritative; only ask tags when it had none.
+        versions = [v for v in versions if _version_key(v) is not None]
+        if versions:
+            break
+    if versions:
+        return max(versions, key=_version_key), ""
+    return "", "; ".join(errors) or "no remote version found"
+
+
+def _local_sha(repo=REPO):
+    try:
+        return git(repo, "rev-parse", "HEAD").stdout.strip()
+    except OSError:
+        return ""
+
+
+def _remote_sha(repo=REPO):
+    override = str(os.environ.get("ORCH_UPDATE_SHA_URL")
+                   or os.environ.get("ORCH_UPDATE_URL") or "").strip()
+    api = str(os.environ.get("ORCH_GITHUB_API")
+              or os.environ.get("ORCH_UPDATE_API")
+              or "https://api.github.com").rstrip("/")
+    if override:
+        urls = [override]
+    elif GITHUB_API != _DEFAULT_GITHUB_API:
+        #A caller (or test) replaced the old commit URL directly.
+        urls = [GITHUB_API]
+    else:
+        slug = _github_slug(repo)
+        try:
+            branch = git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+        except OSError:
+            branch = ""
+        branch = branch or "main"
+        urls = [f"{api}/repos/{slug}/commits/{quote(branch)}"]
+        if branch != "main":
+            urls.append(f"{api}/repos/{slug}/commits/main")
+    errors = []
+    for url in urls:
+        data, err = _http_json(url, headers={
+            "Accept": "application/vnd.github.v3.sha, application/vnd.github+json"})
+        if err:
+            errors.append(err)
+            continue
+        values = []
+        if isinstance(data, str) and re.match(r"^[0-9a-fA-F]{7,64}$", data.strip()):
+            values.append(data.strip())
+        elif isinstance(data, dict):
+            if isinstance(data.get("sha"), str):
+                values.append(data["sha"].strip())
+            #A tag/release may carry its commit under a nested key.
+            for key in ("commit", "target", "object"):
+                nested = data.get(key)
+                if isinstance(nested, dict) and isinstance(nested.get("sha"), str):
+                    values.append(nested["sha"].strip())
+        elif isinstance(data, list) and data:
+            first = data[0]
+            if isinstance(first, dict) and isinstance(first.get("sha"), str):
+                values.append(first["sha"].strip())
+        if values:
+            return values[0], ""
+    return "", "; ".join(errors) or "no remote commit found"
+
+
+def check_version(repo=REPO, force=False, include_commit=True):
+    """Compare the local version/commit with the remote and explain the answer.
+
+    Network and parse faults return ok=False with update_available=False. A
+    popup must never offer an update because the check itself failed.
+    """
+    repo = Path(repo).resolve()
+    now = time.time()
+    with _UPDATE_LOCK:
+        cached = _UPDATE_CACHE.get("data")
+        if (not force and cached and _UPDATE_CACHE.get("repo") == str(repo)
+                and now - float(_UPDATE_CACHE.get("at") or 0) < UPDATE_CACHE_TTL):
+            return dict(cached)
+    local_ver = _read_version(repo)
+    local_sha = _local_sha(repo)
+    #One network round trip instead of two when the host is slow or offline.
+    remote_ver, ver_err, remote_sha, sha_err = "", "", "", ""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        version_job = pool.submit(_remote_version, repo)
+        sha_job = pool.submit(_remote_sha, repo) if include_commit else None
+        try:
+            remote_ver, ver_err = version_job.result()
+        except Exception as exc:
+            ver_err = str(exc)[:240]
+        if sha_job is not None:
+            try:
+                remote_sha, sha_err = sha_job.result()
+            except Exception as exc:
+                sha_err = str(exc)[:240]
+    relation = "unknown"
+    if remote_ver:
+        cmp = compare_versions(remote_ver, local_ver)
+        if cmp is None:
+            relation = "same" if remote_ver.lstrip("vV") == local_ver.lstrip("vV") else "different"
+        else:
+            relation = ("behind" if cmp > 0 else
+                        "ahead" if cmp < 0 else "same")
+    update = False
+    if relation == "behind":
+        update = True
+    elif relation == "ahead":
+        update = False
+    elif remote_ver and relation == "same":
+        update = bool(remote_sha and local_sha and remote_sha != local_sha)
+    elif remote_sha and local_sha:
+        update = remote_sha != local_sha
+        relation = "behind" if update else "same"
+    if (remote_sha and local_sha and remote_sha == local_sha
+            and relation not in ("behind", "ahead")):
+        relation = "same"
+        update = False
+    ok = bool(remote_ver or remote_sha)
+    reason = ""
+    if not ok:
+        reason = ver_err or sha_err or "update check unavailable"
+    elif not remote_ver:
+        reason = "remote version unavailable; compared commits"
+    elif relation == "same" and not remote_sha and sha_err:
+        reason = "remote version matches; commit check unavailable"
+    latest = (remote_ver or local_ver) if ok else ""
+    data = {
+        "ok": ok,
+        "version": local_ver,
+        "app_version": local_ver,
+        "current_version": local_ver,
+        "current": local_ver,
+        "current_tag": local_ver,
+        "latest_version": latest,
+        "latest": latest,
+        "latest_tag": remote_ver if ok else "",
+        "latest_version_known": bool(remote_ver),
+        "current_sha": local_sha,
+        "latest_sha": remote_sha,
+        "update_available": update,
+        "has_update": update,
+        "available": update,
+        "behind": update,
+        "relation": relation,
+        "reason": reason,
+        "message": reason,
+        "error": "" if ok else reason,
+        "checked_at": now,
+        "checked_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                       time.gmtime(now)),
+        "source": "remote" if ok else "error",
+    }
+    with _UPDATE_LOCK:
+        _UPDATE_CACHE.update({"at": now, "repo": str(repo), "data": dict(data)})
+    return data
+
+
+def check_update(repo=REPO, force=False):
+    """Alias the update popup can call without knowing the internal name."""
+    return check_version(repo, force=force)
+
+
+def version_status(repo=REPO, force=False):
+    return check_version(repo, force=force)
+
+
+def check_git_update(repo=REPO):
+    """Old popup contract: return the new remote SHA, or None."""
+    try:
+        local = _local_sha(repo)
+        if not local:
+            return None
+        remote, _ = _remote_sha(repo)
+        if remote and remote != local:
+            return remote
+    except Exception:
+        return None
+    return None
+
+
+def do_git_update(repo=REPO):
+    """Fast-forward from the public HTTPS remote. Kept for the old popup."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "pull", GITHUB_HTTPS, "main",
+             "--ff-only"],
+            capture_output=True, text=True, timeout=60)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
 def extract_json(text):
     """Return the first balanced {...} block, or None."""
     start = text.find("{")
@@ -823,15 +1213,58 @@ def extract_json(text):
         start = text.find("{", start + 1)
     return None
 
+def _json_objects(text):
+    """Every top-level balanced object, in order, even after thinking JSON."""
+    raw = str(text or "")
+    start = raw.find("{")
+    while start >= 0:
+        depth, in_str, esc = 0, False, False
+        end = -1
+        for i in range(start, len(raw)):
+            ch = raw[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end < 0:
+            start = raw.find("{", start + 1)
+            continue
+        yield raw[start:end + 1]
+        start = raw.find("{", end + 1)
+
+
 def clean_plan(raw, prompt):
     """Parse planner text into the contract plan. Fall back on any fault."""
     base = {"summary": prompt[:160],
             "tasks": [{"title": prompt[:60], "brief": prompt}], "verify": []}
-    block = extract_json(raw)
-    try:
-        data = json.loads(block) if block else None
-    except ValueError:
-        data = None
+    parsed = []
+    for block in _json_objects(raw):
+        try:
+            data = json.loads(block)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            parsed.append(data)
+    #A thinking event is often JSON too; prefer the last object with tasks.
+    data = None
+    for candidate in reversed(parsed):
+        if isinstance(candidate.get("tasks"), list):
+            data = candidate
+            break
+    if data is None:
+        data = next((c for c in reversed(parsed) if c.get("summary")), None)
     if not isinstance(data, dict):
         return base
     tasks = []
@@ -846,16 +1279,613 @@ def clean_plan(raw, prompt):
     return {"summary": str(data.get("summary") or ""),
             "tasks": tasks, "verify": verify}
 
+#Vault pages, links, and the structured context handed to every agent.
+_MD_LINK = re.compile(
+    r"!?\[([^\]]*)\]\(\s*(?:<([^>]+)>|([^)\s]+))"
+    r"(?:\s+[\"'][^\"']*[\"'])?\s*\)")
+_WIKI_LINK = re.compile(r"(!?)\[\[([^\]]+)\]\]")
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_WORD = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{2,}")
+_STOP = {
+    "the", "and", "for", "with", "from", "that", "this", "into", "your",
+    "you", "are", "was", "were", "have", "has", "had", "not", "but", "all",
+    "any", "can", "will", "would", "should", "must", "use", "using", "make",
+    "create", "file", "files", "code", "please", "then", "than", "when",
+    "what", "where", "which", "while", "also", "only", "just", "our", "out",
+}
+_SESSION_LOCK = threading.Lock()
+_SESSION_HISTORY = {}
+
+
+def _vault_root():
+    if not VAULT:
+        return None
+    try:
+        root = Path(VAULT).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return root if root.is_dir() else None
+
+
+def _vault_page_paths(root, limit=VAULT_PAGE_LIST_LIMIT):
+    skip = {".obsidian", ".git", ".trash", "node_modules"}
+    out = []
+    try:
+        children = sorted(root.rglob("*.md"))
+    except OSError:
+        return out
+    for path in children:
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            continue
+        if skip & set(rel.parts) or not path.is_file():
+            continue
+        out.append(rel.as_posix())
+        if len(out) >= limit:
+            break
+    return out
+
+
+def vault_pages(root=None):
+    """Every markdown page path in the vault, sorted and path-safe."""
+    if root is None:
+        root = _vault_root()
+    else:
+        try:
+            root = Path(root).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            root = None
+        if root is not None and not root.is_dir():
+            root = None
+    return _vault_page_paths(root) if root else []
+
+
+def _read_vault_page(root, rel, limit=CONTEXT_PAGE_CHARS):
+    try:
+        text = (root / rel).read_text(errors="replace")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if limit and len(text) > limit:
+        return text[:limit] + "\n...[page continues]"
+    return text
+
+
+def _without_code(text):
+    """Ignore links that are only examples inside code spans or fences."""
+    text = re.sub(r"(?ms)^\s*```.*?^\s*```\s*$", "", str(text or ""))
+    text = re.sub(r"(?ms)^\s*~~~.*?^\s*~~~\s*$", "", text)
+    text = re.sub(r"`[^`\n]*`", "", text)
+    return text
+
+
+def _link_targets(text):
+    """Yield (kind, raw_target, label) for markdown and wiki links."""
+    text = _without_code(text)
+    for match in _MD_LINK.finditer(text or ""):
+        yield "markdown", (match.group(2) or match.group(3)), match.group(1)
+    for match in _WIKI_LINK.finditer(text or ""):
+        target = match.group(2).split("|", 1)[0]
+        yield "wiki", target, match.group(2).split("|", 1)[-1]
+
+
+def _resolve_vault_link(root, source, raw, known=None):
+    """Resolve an internal link to a vault-relative markdown path, or ''."""
+    target = str(raw or "").strip()
+    if not target:
+        return ""
+    target = target.split("#", 1)[0].strip()
+    if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+        return ""
+    try:
+        from urllib.parse import unquote
+        target = unquote(target)
+    except Exception:
+        pass
+    target = target.replace("\\", "/")
+    root = Path(root)
+    candidates = []
+    if target.startswith("/"):
+        candidates.append(target.lstrip("/"))
+    else:
+        candidates.append((Path(source).parent / target).as_posix())
+        candidates.append(target)
+    for candidate in candidates:
+        try:
+            rel = Path(candidate).as_posix()
+            rel = str(Path(rel))
+            parts = []
+            for part in rel.split("/"):
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    if not parts:
+                        raise ValueError
+                    parts.pop()
+                else:
+                    parts.append(part)
+            rel = "/".join(parts)
+        except (ValueError, OSError):
+            continue
+        if not rel.lower().endswith(".md"):
+            rel += ".md"
+        if (root / rel).is_file():
+            return rel
+    #Obsidian wiki links often use only the page stem.
+    stem = Path(target).stem.lower()
+    for rel in (known if known is not None else _vault_page_paths(root)):
+        if Path(rel).stem.lower() == stem:
+            return rel
+    return ""
+
+
+def vault_graph(root=None):
+    """Pages become nodes; internal markdown/wiki links become edges."""
+    if root is None:
+        root = _vault_root()
+    else:
+        try:
+            root = Path(root).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            root = None
+        if root is not None and not root.is_dir():
+            root = None
+    if not root:
+        return {"ok": False, "reason": "no vault configured", "root": "",
+                "files": [], "pages": [], "page_paths": [], "nodes": [],
+                "edges": [], "links": [],
+                "graph": {"nodes": [], "edges": []}}
+    paths = _vault_page_paths(root)
+    nodes = []
+    edges = []
+    seen = set()
+    for rel in paths:
+        try:
+            stat = (root / rel).stat()
+            size, mtime = stat.st_size, stat.st_mtime
+        except OSError:
+            size, mtime = 0, 0
+        title = Path(rel).stem
+        nodes.append({"id": rel, "path": rel, "page": rel, "name": Path(rel).name,
+                      "label": title, "title": title, "type": "page",
+                      "kind": "page", "size": size, "mtime": mtime})
+        text = _read_vault_page(root, rel, limit=0)
+        for kind, target, label in _link_targets(text):
+            resolved = _resolve_vault_link(root, rel, target, paths)
+            if not resolved or resolved == rel:
+                continue
+            key = (rel, resolved, kind, str(label))
+            if key in seen:
+                continue
+            seen.add(key)
+            edges.append({"source": rel, "target": resolved,
+                          "from": rel, "to": resolved,
+                          "source_path": rel, "target_path": resolved,
+                          "type": kind, "kind": kind, "link_type": kind,
+                          "internal": True, "markdown": kind == "markdown",
+                          "label": str(label or ""),
+                          "raw": str(target or "")})
+    return {"ok": True, "root": str(root), "files": paths, "pages": nodes,
+            "page_paths": paths, "nodes": nodes, "edges": edges,
+            "links": edges, "graph": {"nodes": nodes, "edges": edges}}
+
+
+def _tokens(text):
+    return {w.lower() for w in _WORD.findall(str(text or ""))
+            if w.lower() not in _STOP and len(w) >= 3}
+
+
+def _project_note(root, cwd):
+    name = Path(cwd).resolve().name
+    for rel in (f"Projects/{name}.md", f"{name}.md"):
+        if (Path(root) / rel).is_file():
+            return rel
+    return ""
+
+
+def select_vault_pages(prompt, cwd, extra="", limit=VAULT_PAGE_LIMIT):
+    """Rank vault pages by mention, project link, and term overlap."""
+    root = _vault_root()
+    if not root:
+        return {"ok": False, "reason": "no vault configured", "root": "",
+                "pages": [], "paths": [], "files": [], "nodes": [],
+                "edges": [], "graph": {"nodes": [], "edges": []}}
+    graph = vault_graph()
+    paths = graph.get("files") or []
+    wanted = _tokens(str(prompt or "") + "\n" + str(extra or ""))
+    blob = (str(prompt or "") + "\n" + str(extra or "")).lower()
+    project = _project_note(root, cwd)
+    neighbors = {e.get("target") for e in graph.get("edges") or []
+                 if e.get("source") == project}
+    scores, reasons, texts = {}, {}, {}
+    for rel in paths:
+        lower = rel.lower()
+        stem = Path(rel).stem.lower()
+        score, why = 0, []
+        if rel == project:
+            score += 120
+            why.append("project note")
+        if lower in blob or stem in blob:
+            score += 80
+            why.append("named in request")
+        if rel in neighbors:
+            score += 35
+            why.append("linked from project note")
+        path_hits = wanted & _tokens(lower.replace("/", " "))
+        if path_hits:
+            score += 8 * len(path_hits)
+            why.append("path terms")
+        #Content can make a page relevant even when its path was not named.
+        text = _read_vault_page(root, rel)
+        texts[rel] = text
+        hits = wanted & _tokens(text)
+        if hits:
+            score += min(24, len(hits) * 2)
+            why.append("content terms")
+        if score > 0:
+            scores[rel], reasons[rel] = score, ", ".join(why)
+    selected = sorted(scores, key=lambda rel: (-scores[rel], rel))[:max(1, limit)]
+    if project and project not in selected:
+        selected.insert(0, project)
+    pages = []
+    for rel in selected[:max(1, limit)]:
+        text = texts.get(rel)
+        if text is None:
+            text = _read_vault_page(root, rel)
+        pages.append({"path": rel, "title": Path(rel).stem,
+                      "content": text, "text": text,
+                      "reason": reasons.get(rel, "vault context"),
+                      "score": scores.get(rel, 0)})
+    out_paths = [p["path"] for p in pages]
+    return {"ok": True, "root": str(root), "pages": pages,
+            "paths": out_paths, "page_paths": out_paths,
+            "files": graph.get("files") or [], "nodes": graph.get("nodes") or [],
+            "edges": graph.get("edges") or [],
+            "graph": graph.get("graph") or {"nodes": [], "edges": []}}
+
+
+def vault_context(prompt, cwd, extra="", limit=VAULT_PAGE_LIMIT):
+    return select_vault_pages(prompt, cwd, extra, limit)
+
+
 def vault_note(cwd):
     """Read the project note from the vault. Empty when no vault is set."""
-    if not VAULT:
+    root = _vault_root()
+    if not root:
         return ""
-    vault = Path(VAULT).expanduser()
-    name = Path(cwd).resolve().name
-    for path in (vault / "Projects" / f"{name}.md", vault / f"{name}.md"):
-        if path.is_file():
-            return path.read_text(errors="replace")[:4000]
+    rel = _project_note(root, cwd)
+    return _read_vault_page(root, rel, limit=0) if rel else ""
+
+
+def _message_text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(parts)
+    if isinstance(value, dict):
+        text = value.get("text") or value.get("content")
+        return _message_text(text)
     return ""
+
+
+def _normalise_messages(rows):
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            if isinstance(row, str) and row.strip():
+                out.append({"role": "user", "content": row.strip()})
+            continue
+        role = str(row.get("role") or row.get("sender") or "user").lower()
+        role = {"human": "user", "ai": "assistant", "bot": "assistant"}.get(role, role)
+        text = _message_text(row.get("content", row.get("text", row.get("message", ""))))
+        if not text.strip():
+            continue
+        if len(text) > CONTEXT_MESSAGE_CHARS:
+            text = (text[:CONTEXT_MESSAGE_CHARS]
+                    + "\n...[message continues]")
+        out.append({"role": role, "content": text})
+    return out
+
+
+def remember_session_message(sid, role, text):
+    if not sid:
+        return
+    with _SESSION_LOCK:
+        rows = _SESSION_HISTORY.setdefault(sid, [])
+        rows.append({"role": str(role), "content": str(text)})
+        if len(rows) > 200:
+            del rows[:-200]
+
+
+def local_session_messages(sid):
+    if not sid:
+        return []
+    with _SESSION_LOCK:
+        return [dict(row) for row in _SESSION_HISTORY.get(sid, [])]
+
+
+def fetch_session_messages(sid):
+    if not sid:
+        return []
+    paths = ("/api/session?session_id=" + quote(str(sid)),
+             "/api/sessions/" + quote(str(sid)))
+    for path in paths:
+        status, data, err = _webui_call("GET", path, timeout=4)
+        if err or not (200 <= status < 300) or not isinstance(data, dict):
+            continue
+        session = data.get("session") if isinstance(data.get("session"), dict) else data
+        rows = (session.get("messages") or data.get("messages")
+                or session.get("history") or data.get("history"))
+        if isinstance(rows, list):
+            return _normalise_messages(rows)
+    return []
+
+
+def conversation_context(sid="", supplied=None):
+    rows = _normalise_messages(supplied or []) if supplied else []
+    stored = local_session_messages(sid)
+    remote = fetch_session_messages(sid) if sid and not rows else []
+    if remote:
+        #The chat backend is the source of truth; add only local turns it lacks.
+        combined = list(remote)
+        combined += [row for row in stored if row not in combined]
+    elif rows:
+        combined = list(rows) + [row for row in stored if row not in rows]
+    else:
+        combined = stored
+    #A chat append and a session read can both carry the newest turn.
+    deduped = []
+    for row in combined:
+        if deduped and deduped[-1] == row:
+            continue
+        deduped.append(row)
+    rows = deduped[-max(1, CONTEXT_HISTORY_LIMIT):]
+    summary = _summarise_messages(rows)
+    return {"session_id": str(sid or ""), "messages": rows,
+            "history": rows, "summary": summary,
+            "message_count": len(rows)}
+
+
+def _summarise_messages(rows):
+    if not rows:
+        return "No earlier conversation was available."
+    older = rows[:-8]
+    recent = rows[-8:]
+    parts = []
+    if older:
+        counts = {}
+        for row in older:
+            counts[row["role"]] = counts.get(row["role"], 0) + 1
+        parts.append("%d earlier messages (%s)." % (
+            len(older), ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))))
+        for row in older[-4:]:
+            text = " ".join(row["content"].split())
+            if text:
+                parts.append(f"{row['role']}: {text[:500]}")
+    for row in recent[-3:]:
+        text = " ".join(row["content"].split())
+        if text:
+            parts.append(f"{row['role']}: {text[:700]}")
+    return "\n".join(parts) or "Conversation was empty."
+
+
+def distill_request(prompt):
+    """Turn the raw request into a goal and the constraints worth obeying."""
+    text = str(prompt or "").strip()
+    lines = [line.strip(" \t-*\u2022") for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    goal = lines[0] if lines else text
+    if len(goal) > 1200:
+        cut = re.split(r"(?<=[.!?])\s+", goal)[0]
+        goal = cut[:1200]
+    constraints = []
+    goal_words = {"must", "should", "shall", "required", "requirement",
+                  "only", "never", "always", "ensure", "avoid", "without",
+                  "don't", "dont", "do not", "constraint", "cannot", "can't",
+                  "no ", "keep ", "use ", "preserve", "follow"}
+    for line in lines or [text]:
+        lower = line.lower()
+        if any(word in lower for word in goal_words):
+            if line not in constraints:
+                constraints.append(line)
+    #A sentence can hold a constraint even when it starts the request.
+    for sentence in re.split(r"(?<=[.!?])\s+", " ".join(lines)):
+        lower = sentence.lower()
+        if any(word in lower for word in goal_words):
+            sentence = sentence.strip()
+            if sentence and sentence not in constraints:
+                constraints.append(sentence)
+    return {"goal": goal, "goals": [goal] if goal else [],
+            "constraints": constraints[:30], "request": text}
+
+
+def repository_state(repo=REPO, listing_limit=REPO_LIST_LIMIT):
+    """A compact but complete picture of the checkout at request time."""
+    repo = Path(repo)
+    def out(*args):
+        try:
+            return git(repo, *args).stdout.strip()
+        except OSError:
+            return ""
+    branch = out("rev-parse", "--abbrev-ref", "HEAD")
+    head = out("rev-parse", "HEAD")
+    status = [line for line in out("status", "--porcelain", "-uall").splitlines() if line]
+    changed, untracked = [], []
+    for line in status:
+        name = line[3:].strip() if len(line) > 3 else line.strip()
+        if line.startswith("??"):
+            untracked.append(name)
+        elif name:
+            changed.append(name)
+    diffstat = out("diff", "--stat", "HEAD")
+    staged = out("diff", "--cached", "--stat")
+    diff = out("diff", "HEAD")
+    staged_diff = out("diff", "--cached")
+    commits = [line for line in out(
+        "log", "-8", "--pretty=format:%h %s").splitlines() if line]
+    listing = repo_listing(repo, limit=listing_limit)
+    files = [name for name in listing.splitlines() if name and name != "(empty)"]
+    tests = [name for name in files if re.search(
+        r"(^|/)(test[^/]*|tests?/|spec[^/]*)(\.|$)", name, re.I)]
+    return {"root": str(repo), "branch": branch, "head": head,
+            "status": status, "changed_files": changed,
+            "untracked_files": untracked, "diffstat": diffstat,
+            "staged_diffstat": staged, "diff": diff,
+            "staged_diff": staged_diff, "recent_commits": commits,
+            "files": files, "listing": listing, "test_files": tests,
+            "clean": not status}
+
+
+def build_context(orch, job, repo=None, extra=""):
+    """Synthesise the one structured package used by planner and workers.
+
+    The public calls are build_context(orch, job, repo) and the shorthand
+    build_context(prompt, repo), so the helper is forgiving about arguments.
+    """
+    if not isinstance(job, dict):
+        first, second, third = orch, job, repo
+        if isinstance(first, dict):
+            job, repo = first, second
+            extra = third if isinstance(third, str) else extra
+            orch = None
+        else:
+            job = {"prompt": str(first or ""), "history": [],
+                   "session_id": ""}
+            repo = second
+            extra = third if isinstance(third, str) else extra
+            orch = first if hasattr(first, "emit") else None
+    if repo is None:
+        repo = REPO
+    prompt = str(job.get("prompt") or "")
+    sid = str(job.get("session_id") or "")
+    distilled = distill_request(prompt)
+    convo = conversation_context(sid, job.get("history") or job.get("messages"))
+    repo_state = repository_state(repo)
+    vault = vault_context(prompt, repo, extra=extra)
+    paths = list(vault.get("paths") or [])
+    ctx = {
+        "goal": distilled["goal"],
+        "goals": distilled["goals"],
+        "constraints": distilled["constraints"],
+        "distilled": distilled,
+        "request": prompt,
+        "conversation": convo,
+        "history": convo["messages"],
+        "conversation_history": convo["messages"],
+        "summary": convo["summary"],
+        "conversation_summary": convo["summary"],
+        "repository": repo_state,
+        "repo": repo_state,
+        "repository_state": repo_state,
+        "vault": vault,
+        "vault_context": vault,
+        "relevant_vault_pages": vault.get("pages") or [],
+        "vault_pages": paths,
+        "vault_paths": paths,
+        "vault_page_paths": paths,
+        "context_pages": paths,
+        "graph": vault.get("graph") or {"nodes": [], "edges": []},
+        "vault_graph": vault.get("graph") or {"nodes": [], "edges": []},
+    }
+    #The orchestrator is an agent too: make its synthesis visible and replayable.
+    thoughts = [
+        "Synthesised request goal and %d constraint(s)." % len(ctx["constraints"]),
+        "Conversation summary: %d message(s) in context." % convo["message_count"],
+        "Repository %s at %s; %d changed, %d untracked." % (
+            repo_state["branch"] or "?", (repo_state["head"] or "?")[:12],
+            len(repo_state["changed_files"]), len(repo_state["untracked_files"])),
+        "Selected %d vault page(s): %s" % (
+            len(paths), ", ".join(paths) or "(none)"),
+    ]
+    if orch is not None:
+        for thought in thoughts:
+            orch.emit("thinking", thought, ORCH_AGENT)
+            orch.emit("reasoning", thought, ORCH_AGENT)
+        orch.emit("context", json.dumps(ctx, ensure_ascii=False, default=str),
+                  ORCH_AGENT)
+        orch.emit("info", "context: %d messages, %d files, %d vault pages" % (
+            convo["message_count"], len(repo_state["files"]), len(paths)))
+    return ctx
+
+
+def compose_context(prompt, cwd=None, history=None, extra="", orch=None):
+    """Convenience wrapper for callers that only have a prompt and a folder."""
+    job = {"prompt": str(prompt or ""), "history": history or [],
+           "session_id": ""}
+    return build_context(orch, job, cwd or REPO, extra)
+
+
+def synthesize_context(prompt, cwd=None, history=None, extra="", orch=None):
+    return compose_context(prompt, cwd, history, extra, orch)
+
+
+def prepare_context(prompt, cwd=None, history=None, extra="", orch=None):
+    return compose_context(prompt, cwd, history, extra, orch)
+
+
+def render_context(ctx, worker=False):
+    """Render the package as prompt text that still reads like a brief."""
+    lines = ["# Orchestrator context", "", "## Goal", ctx.get("goal") or "(not stated)", ""]
+    constraints = ctx.get("constraints") or []
+    lines.append("## Constraints")
+    lines.extend("- " + str(item) for item in constraints)
+    if not constraints:
+        lines.append("- None stated; follow the repository's existing conventions.")
+    lines += ["", "## Conversation summary", str(ctx.get("summary") or ""), ""]
+    convo = ctx.get("conversation") or {}
+    messages = convo.get("messages") or []
+    if messages:
+        lines.append("## Conversation history")
+        for row in messages:
+            lines.append(f"### {row.get('role', 'user')}")
+            lines.append(str(row.get("content") or ""))
+        lines.append("")
+    repo = ctx.get("repository") or {}
+    lines += ["## Repository state",
+              f"- root: {repo.get('root', '')}",
+              f"- branch: {repo.get('branch', '')}",
+              f"- head: {repo.get('head', '')}",
+              f"- working tree: {'clean' if repo.get('clean') else 'has changes'}"]
+    if repo.get("changed_files"):
+        lines.append("- changed: " + ", ".join(repo["changed_files"][:200]))
+    if repo.get("untracked_files"):
+        lines.append("- untracked: " + ", ".join(repo["untracked_files"][:200]))
+    if repo.get("diffstat"):
+        lines += ["### Diff stat", repo["diffstat"]]
+    if repo.get("staged_diffstat"):
+        lines += ["### Staged diff stat", repo["staged_diffstat"]]
+    if repo.get("diff"):
+        lines += ["### Working tree diff", repo["diff"]]
+    if repo.get("staged_diff"):
+        lines += ["### Staged diff", repo["staged_diff"]]
+    if repo.get("recent_commits"):
+        lines += ["### Recent commits"] + repo["recent_commits"]
+    if repo.get("test_files"):
+        lines.append("- test files: " + ", ".join(repo["test_files"][:100]))
+    lines += ["### Repository files", repo.get("listing") or "(empty)", ""]
+    vault = ctx.get("vault") or {}
+    pages = vault.get("pages") or []
+    lines += ["## Relevant vault pages"]
+    lines.append("- exact paths: " + (", ".join(ctx.get("vault_pages") or []) or "(none)"))
+    for page in pages:
+        lines += [f"### {page.get('path', '')}",
+                  f"_why: {page.get('reason', '')}_",
+                  str(page.get("content") or ""), ""]
+    if not pages:
+        lines.append("(No relevant vault page was found.)")
+    lines += ["", "## User request", str(ctx.get("request") or ""), ""]
+    if worker:
+        lines.append("Use this context, then complete only the assigned task below. "
+                     "Do not repeat work already merged into the repository.")
+    return "\n".join(lines)
 
 def notify(text):
     if not NTFY:
@@ -972,10 +2002,18 @@ class Orch:
             return self.stop_flag
 
     def snapshot(self):
-        return {"phase": self.phase,
-                "job": dict(self.job) if self.job else None,
-                "plan": self.plan,
+        job = dict(self.job) if self.job else None
+        ctx = (job or {}).get("context") or {}
+        return {"phase": self.phase, "job": job, "plan": self.plan,
                 "agents": [dict(a) for a in self.agents],
+                "context": ctx,
+                "vault_pages": (job or {}).get("vault_pages")
+                or ctx.get("vault_pages") or [],
+                "vault_paths": (job or {}).get("vault_paths")
+                or ctx.get("vault_paths") or [],
+                "context_pages": (job or {}).get("context_pages")
+                or ctx.get("context_pages") or [],
+                "graph": ctx.get("graph") or {"nodes": [], "edges": []},
                 "last_event_id": self.log.last()}
 
     def state(self, sid=""):
@@ -989,7 +2027,10 @@ class Orch:
             if sid and sid in self.by_session:
                 return dict(self.by_session[sid])
             return {"phase": "idle", "job": None, "plan": None,
-                    "agents": [], "last_event_id": self.log.last()}
+                    "agents": [], "context": None, "vault_pages": [],
+                    "vault_paths": [], "context_pages": [],
+                    "graph": {"nodes": [], "edges": []},
+                    "last_event_id": self.log.last()}
 
     def remember(self, job):
         """Keep the finished snapshot for its chat, on disk too."""
@@ -1015,17 +2056,52 @@ class Orch:
             if not job:
                 return {"ok": False, "reason": "no job for this chat"}
         rows = self.log.for_job(job["id"])
-        planner = [r["text"] for r in rows if r["kind"] == "planner"]
+        #thinking is the canonical kind; reasoning is the compatibility alias.
+        planner = [r["text"] for r in rows
+                   if r["agent"] == PLANNER_AGENT
+                   and r["kind"] in ("planner", "thinking")]
+        planner_thinking = [r["text"] for r in rows
+                            if r["agent"] == PLANNER_AGENT
+                            and r["kind"] == "thinking"]
+        orchestrator = [r["text"] for r in rows
+                        if r["agent"] == ORCH_AGENT
+                        and r["kind"] in ("thinking", "context", "orchestrator")]
         notes = [r["text"] for r in rows
                  if r["kind"] in ("info", "error", "validator")]
-        lines = {}
+        thinking = [r["text"] for r in rows if r["kind"] == "thinking"]
+        reasoning = [r["text"] for r in rows if r["kind"] == "reasoning"]
+        lines, thoughts = {}, {}
         for r in rows:
-            if r["kind"] == "agent":
+            if r["kind"] in ("agent", "thinking"):
                 lines.setdefault(r["agent"], []).append(r["text"])
+            if r["kind"] == "thinking" and r["agent"] >= 0:
+                thoughts.setdefault(r["agent"], []).append(r["text"])
         for a in agents:
             a["lines"] = lines.get(a["index"], [])
+            a["thinking"] = thoughts.get(a["index"], [])
+            a["reasoning"] = thoughts.get(a["index"], [])
+            a["output"] = "\n".join(a.get("lines") or [])
+            ctx = job.get("context") or {}
+            a["vault_pages"] = job.get("vault_pages") or ctx.get("vault_pages") or []
+            a["vault_paths"] = job.get("vault_paths") or ctx.get("vault_paths") or []
+            a["context_pages"] = (job.get("context_pages")
+                                  or ctx.get("context_pages") or [])
+        ctx = job.get("context") or {}
         return {"ok": True, "job": job, "planner": planner,
-                "notes": notes, "agents": agents,
+                "planner_thinking": planner_thinking,
+                "orchestrator": orchestrator,
+                "orchestrator_thinking": [r["text"] for r in rows
+                                          if r["agent"] == ORCH_AGENT
+                                          and r["kind"] == "thinking"],
+                "thinking": thinking, "reasoning": reasoning,
+                "notes": notes, "agents": agents, "context": ctx,
+                "vault_pages": job.get("vault_pages")
+                or ctx.get("vault_pages") or [],
+                "vault_paths": job.get("vault_paths")
+                or ctx.get("vault_paths") or [],
+                "context_pages": job.get("context_pages")
+                or ctx.get("context_pages") or [],
+                "graph": ctx.get("graph") or {"nodes": [], "edges": []},
                 "planner_model": model_label(
                     PLAN_CMD, with_model(PLAN_ARGS, job.get("planner_model"))),
                 "worker_model": model_label(
@@ -1067,9 +2143,12 @@ class Orch:
         with self.lock:
             self.job_seq += 1
             #Event ids never restart, so the job id is unique across reboots
+            history = (body.get("history") or body.get("messages")
+                       or body.get("conversation") or [])
             job = {"id": f"j{self.log.last() + 1}", "prompt": prompt,
                    "mode": str(body.get("mode") or "smart"),
                    "cwd": cwd, "session_id": sid, "running": True,
+                   "history": history,
                    "planner_model": str(body.get("planner_model") or ""),
                    "worker_model": str(body.get("worker_model") or "")}
             self.job = job
@@ -1134,8 +2213,168 @@ def kill_proc(proc):
         except OSError:
             pass
 
+_THINK_TYPES = {"thinking", "reasoning", "analysis", "thought", "thoughts",
+                "reasoning_content", "thinking_delta", "reasoning_delta"}
+_THINK_PREFIX = re.compile(
+    r"^\s*(?:\[(thinking|reasoning|analysis|thought)\]|"
+    r"(thinking|reasoning|analysis|thought)\s*[:>-])\s*(.*)$", re.I)
+
+
+def _json_text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(filter(None, (_json_text(v) for v in value)))
+    if isinstance(value, dict):
+        for key in ("text", "content", "message", "value", "delta"):
+            if value.get(key) is not None:
+                return _json_text(value[key])
+    return ""
+
+
+def _json_parts(value, thinking=False):
+    """Split one parsed JSON payload into (reasoning, normal) text chunks."""
+    thought, normal = [], []
+    if isinstance(value, str):
+        (thought if thinking else normal).append(value)
+    elif isinstance(value, list):
+        for item in value:
+            a, b = _json_parts(item, thinking)
+            thought.extend(a)
+            normal.extend(b)
+    elif isinstance(value, dict):
+        typ = str(value.get("type") or value.get("kind") or value.get("event")
+                  or value.get("role") or "").lower()
+        child_thought = thinking or typ in _THINK_TYPES or "reason" in typ or "think" in typ
+        for key, item in value.items():
+            low = str(key).lower()
+            if low in ("thinking", "reasoning", "reasoning_content", "analysis",
+                       "thought", "thoughts", "thinking_delta", "reasoning_delta"):
+                if isinstance(item, (str, list, dict)):
+                    a, _ = _json_parts(item, True)
+                    thought.extend(a)
+            elif low in ("text", "content", "delta", "message", "data", "payload",
+                         "result", "output", "choices", "items", "events",
+                         "chunks", "parts", "response"):
+                a, b = _json_parts(item, child_thought)
+                thought.extend(a)
+                normal.extend(b)
+            elif (isinstance(item, (list, dict))
+                  and (child_thought or re.search(
+                      r"event|message|assistant|response|choice|output|content|part|item",
+                      low))):
+                a, b = _json_parts(item, child_thought)
+                thought.extend(a)
+                normal.extend(b)
+    return thought, normal
+
+
+class _OutputParser:
+    """Turn plain, tagged, or JSON-lines output into reasoning and content."""
+
+    def __init__(self):
+        self.block = ""
+        self.fenced = False
+
+    def feed(self, raw):
+        line = _ANSI.sub("", str(raw)).rstrip("\r")
+        out = []
+        if self.block:
+            if self.fenced:
+                if re.match(r"^\s*```\s*$", line):
+                    self.block = ""
+                    self.fenced = False
+                    return out
+                if line.strip():
+                    out.append(("thinking", line))
+                return out
+            close = f"</{self.block}>"
+            low = line.lower()
+            pos = low.find(close)
+            if pos < 0:
+                if line.strip():
+                    out.append(("thinking", line))
+                return out
+            before = line[:pos]
+            if before.strip():
+                out.append(("thinking", before))
+            self.block = ""
+            rest = line[pos + len(close):]
+            if rest.strip():
+                out.extend(self.feed(rest))
+            return out
+        lower = line.lower()
+        for tag in ("thinking", "reasoning", "analysis"):
+            opening, closing = f"<{tag}>", f"</{tag}>"
+            start = lower.find(opening)
+            if start < 0:
+                continue
+            end = lower.find(closing, start + len(opening))
+            before = line[:start]
+            if before.strip():
+                out.append(("normal", before))
+            if end < 0:
+                inner = line[start + len(opening):]
+                if inner.strip():
+                    out.append(("thinking", inner))
+                self.block = tag
+                self.fenced = False
+            else:
+                inner = line[start + len(opening):end]
+                if inner.strip():
+                    out.append(("thinking", inner))
+                rest = line[end + len(closing):]
+                if rest.strip():
+                    out.extend(self.feed(rest))
+            return out
+        fence = re.match(r"^\s*```\s*(thinking|reasoning|analysis)\s*$", line, re.I)
+        if fence:
+            self.block = fence.group(1).lower()
+            self.fenced = True
+            return out
+        #Some harnesses send server-sent events instead of bare JSON lines.
+        event_line = line
+        if re.match(r"^\s*data:\s*", event_line, re.I):
+            event_line = re.sub(r"^\s*data:\s*", "", event_line, count=1,
+                                flags=re.I)
+        prefix = _THINK_PREFIX.match(event_line)
+        if prefix:
+            text = prefix.group(3)
+            if text.strip():
+                out.append(("thinking", text))
+            return out
+        stripped = event_line.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                data = json.loads(stripped)
+            except ValueError:
+                data = None
+            if data is not None:
+                thought, normal = _json_parts(data)
+                if thought or normal:
+                    out.extend(("thinking", t) for t in thought if str(t).strip())
+                    out.extend(("normal", t) for t in normal if str(t).strip())
+                    return out
+        if line.strip():
+            out.append(("normal", line))
+        return out
+
+
+def _emit_output(orch, base_kind, agent, parts):
+    """Emit normal output under the existing kind, reasoning under both aliases."""
+    for kind, text in parts:
+        if not str(text).strip():
+            continue
+        if kind == "thinking":
+            orch.emit("thinking", text, agent)
+            #Keep the older reasoning vocabulary too; clients may ask for either.
+            orch.emit("reasoning", text, agent)
+        else:
+            orch.emit(base_kind, text, agent)
+
+
 def run_stream(orch, argv, cwd, kind, agent, timeout):
-    """Run a command and emit one event per output line. Returns (text, rc)."""
+    """Run a command and stream every line, including reasoning blocks."""
     try:
         proc = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -1148,6 +2387,7 @@ def run_stream(orch, argv, cwd, kind, agent, timeout):
     timer = threading.Timer(timeout, kill_proc, args=(proc,))
     timer.start()
     lines = []
+    parser = _OutputParser()
     try:
         while True:
             line = proc.stdout.readline()
@@ -1155,8 +2395,8 @@ def run_stream(orch, argv, cwd, kind, agent, timeout):
                 break
             line = line.rstrip("\n")
             lines.append(line)
-            if line.strip():
-                orch.emit(kind, line, agent)
+            if line.strip() or parser.block:
+                _emit_output(orch, kind, agent, parser.feed(line))
     finally:
         timer.cancel()
         proc.wait()
@@ -1248,17 +2488,27 @@ def run_job(orch, job):
     work_args = with_model(WORK_ARGS, job.get("worker_model"))
     verify_note = ""
     try:
-        #Orchestrator phase: read the note, ask the planner
+        #Orchestrator phase: synthesise context, then ask the planner.
         orch.set_phase("orchestrator")
-        prompt = job["prompt"]
-        note = vault_note(repo)
-        if note:
-            prompt = f"Project note:\n{note}\n\n{prompt}"
         add_excludes(repo)
-        out, rc = run_stream(orch, split_cmd(PLAN_CMD) + plan_args
-                             + ["-p", PLAN_TEMPLATE % (repo_listing(repo), prompt)],
-                             repo, "planner", -1, PLAN_TIMEOUT)
-        plan = clean_plan(out if rc == 0 else "", job["prompt"])
+        ctx = build_context(orch, job, repo)
+        vault_paths = list(ctx.get("vault_pages") or [])
+        with orch.lock:
+            job["context"] = ctx
+            job["vault_pages"] = vault_paths
+            job["vault_paths"] = vault_paths
+            job["context_pages"] = vault_paths
+        #A planner failure must not forward the raw prompt to workers either.
+        fallback = "Goal: %s\n\nConstraints:\n%s" % (
+            ctx.get("goal") or "", "\n".join(
+                f"- {item}" for item in (ctx.get("constraints") or [])))
+        planner_prompt = PLAN_TEMPLATE % render_context(ctx)
+        with orch.lock:
+            job["planner_prompt"] = planner_prompt
+        out, rc = run_stream(
+            orch, split_cmd(PLAN_CMD) + plan_args + ["-p", planner_prompt],
+            repo, "planner", PLANNER_AGENT, PLAN_TIMEOUT)
+        plan = clean_plan(out if rc == 0 else "", fallback)
         with orch.lock:
             orch.plan = plan
         orch.emit("info", f"plan: {len(plan['tasks'])} tasks")
@@ -1276,7 +2526,10 @@ def run_job(orch, job):
             ok = prepare_worktree(repo, path, branch)
             agents.append({"index": i, "status": "running" if ok else "failed",
                            "model": model, "branch": branch, "log_tail": "",
-                           "started": False,
+                           "started": False, "output": "",
+                           "vault_pages": list(vault_paths),
+                           "vault_paths": list(vault_paths),
+                           "context_pages": list(vault_paths),
                            "title": task["title"], "brief": task["brief"]})
             if not ok:
                 orch.emit("error", f"worktree failed for agent {i}", i)
@@ -1294,13 +2547,18 @@ def run_job(orch, job):
         def work(i, brief, path):
             with orch.lock:
                 agents[i]["started"] = True
+            prompt = ("%s\n\n## Assigned task\n%s" % (
+                render_context(ctx, worker=True), brief))
+            agents[i]["prompt"] = prompt
             text, code = run_stream(
-                orch, split_cmd(WORK_CMD) + work_args + ["-p", brief],
+                orch, split_cmd(WORK_CMD) + work_args + ["-p", prompt],
                 path, "agent", i, WORK_TIMEOUT)
-            tail = text.splitlines()[-1][:200] if text.splitlines() else ""
             with orch.lock:
                 agents[i]["status"] = "done" if code == 0 else "failed"
-                agents[i]["log_tail"] = tail
+                #Keep the full run, not just a clipped last line.
+                agents[i]["log_tail"] = text
+                agents[i]["output"] = text
+                agents[i]["context_prompt"] = prompt
 
         threads = [threading.Thread(
             target=work,
@@ -1336,8 +2594,10 @@ def run_job(orch, job):
             if not ok and "untracked" not in why:
                 orch.emit("validator", f"repairing agent {agent['index']}",
                           agent["index"])
-                ok, why = repair_merge(orch, repo, agent,
-                                       tasks[agent["index"]]["brief"], work_args)
+                ok, why = repair_merge(
+                    orch, repo, agent,
+                    agent.get("context_prompt")
+                    or tasks[agent["index"]]["brief"], work_args)
                 if ok:
                     orch.emit("validator",
                               f"repaired and merged agent-{agent['index']}-fix",
@@ -1409,6 +2669,8 @@ def append_to_session(sid, role, text):
     """
     if not sid:
         return False
+    #Keep a local copy even when the WebUI is offline or being restarted.
+    remember_session_message(sid, role, text)
     body = json.dumps({"session_id": sid, "role": role,
                        "content": str(text)}).encode()
     req = Request(WEBUI_BASE + "/api/session/append", data=body, method="POST")
@@ -1431,7 +2693,8 @@ def job_report(job, plan, agents, ok, verify_note):
                      f"{a['status']} `{a.get('branch', '')}`")
     if verify_note:
         lines += ["", verify_note]
-    return "\n".join(lines[:40])
+    #The report is the durable transcript; do not clip it to a short preview.
+    return "\n".join(lines)
 
 
 def vault_file(rel):
@@ -1446,18 +2709,8 @@ def vault_file(rel):
 
 
 def vault_tree():
-    root = Path(VAULT).expanduser().resolve() if VAULT else None
-    if not root or not root.is_dir():
-        return {"ok": False, "reason": "no vault configured"}
-    skip = {".obsidian", ".git", ".trash"}
-    files = []
-    for p in root.rglob("*.md"):
-        if skip & set(p.relative_to(root).parts):
-            continue
-        files.append(str(p.relative_to(root)))
-        if len(files) >= 500:
-            break
-    return {"ok": True, "root": str(root), "files": sorted(files)}
+    """The vault listing plus graph data used by context selection."""
+    return vault_graph()
 
 
 def usage():
@@ -1531,8 +2784,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(payload, code)
         if url.path == "/api/v1/usage":
             return self.send_json(usage())
+        if url.path in ("/api/v1/version", "/api/v1/version/check",
+                        "/api/v1/app/version", "/api/v1/check-update",
+                        "/api/v1/update", "/api/v1/update/check",
+                        "/api/v1/update/status", "/api/v1/update-status"):
+            q = parse_qs(url.query)
+            force = _query_first(q, "force", "refresh").lower() in (
+                "1", "true", "yes", "on")
+            return self.send_json(check_version(REPO, force=force))
+        if url.path == "/api/v1/context":
+            sid = parse_qs(url.query).get("session_id", [""])[0]
+            state = ORCH.state(sid)
+            return self.send_json({
+                "ok": True, "context": state.get("context"),
+                "vault_pages": state.get("vault_pages") or [],
+                "vault_paths": state.get("vault_paths") or [],
+                "context_pages": state.get("context_pages") or [],
+                "graph": state.get("graph") or vault_graph(),
+            })
         if url.path == "/api/v1/vault":
             return self.send_json(vault_tree())
+        if url.path in ("/api/v1/vault/graph", "/api/v1/vault-graph"):
+            return self.send_json(vault_graph())
         if url.path == "/api/v1/vault/file":
             rel = parse_qs(url.query).get("path", [""])[0]
             p, err = vault_file(rel)
@@ -1597,6 +2870,12 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
         except (ValueError, TypeError):
             body = {}
+        if path in ("/api/v1/version", "/api/v1/version/check",
+                    "/api/v1/app/version", "/api/v1/check-update",
+                    "/api/v1/update", "/api/v1/update/check",
+                    "/api/v1/update/status", "/api/v1/update-status"):
+            force = bool(body.get("force") or body.get("refresh"))
+            return self.send_json(check_version(REPO, force=force))
         if path in SETTINGS_WRITE_PATHS:
             payload, code = _settings_update(body)
             return self.send_json(payload, code)
