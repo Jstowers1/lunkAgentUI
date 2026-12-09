@@ -40,6 +40,7 @@ PLAN_TIMEOUT = float(os.environ.get("ORCH_PLAN_TIMEOUT", "600"))
 WORK_TIMEOUT = float(os.environ.get("ORCH_WORK_TIMEOUT", "1800"))
 VAULT = os.environ.get("ORCH_VAULT") or ""
 REPO = Path(__file__).resolve().parent
+ACTIVE_CWD = os.environ.get("ORCH_WORKSPACE") or os.environ.get("ORCH_CWD") or ""
 NTFY = os.environ.get("NTFY_TOPIC", "")
 #The app talks only to this service; WebUI calls are proxied under /webui/
 def _webui_base():
@@ -82,6 +83,647 @@ def with_model(args, model):
     out = list(args)
     out[out.index("--model") + 1] = str(model)
     return out
+
+
+#The app gets one API for the WebUI's settings and model catalog. These helpers
+#talk to the upstream WebUI on the server side, so the browser still needs only
+#this service's origin.
+def _webui_call(method, path, body=None, timeout=30):
+    """Call the Hermes WebUI API and return (status, parsed_body, error)."""
+    data = None
+    if body is not None:
+        try:
+            data = json.dumps(body).encode()
+        except (TypeError, ValueError) as exc:
+            return 0, None, f"bad request body: {exc}"
+    req = Request(WEBUI_BASE + path, data=data, method=method)
+    req.add_header("Accept", "application/json")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urlopen(req, timeout=timeout) as res:
+            raw = res.read()
+            status = int(getattr(res, "status", 200) or 200)
+    except HTTPError as exc:
+        try:
+            raw = exc.read()
+        except OSError:
+            raw = b""
+        status = int(exc.code or 500)
+    except (OSError, ValueError) as exc:
+        return 0, None, str(exc)[:300]
+    if not raw:
+        return status, {}, ""
+    try:
+        return status, json.loads(raw.decode("utf-8")), ""
+    except (ValueError, UnicodeDecodeError):
+        return status, raw.decode("utf-8", "replace"), ""
+
+
+def _upstream_ok(status, data, err=""):
+    if err or not (200 <= status < 300):
+        return False
+    if isinstance(data, dict):
+        if data.get("ok") is False:
+            return False
+        if data.get("error") and data.get("ok") is not True:
+            return False
+    return True
+
+
+def _upstream_reason(data, err="", status=0):
+    if isinstance(data, dict):
+        for key in ("reason", "error", "message", "detail"):
+            if data.get(key):
+                return str(data[key])[:300]
+    if err:
+        return str(err)[:300]
+    return f"webui answered {status}" if status else "webui unreachable"
+
+
+def _hermes_state_dir():
+    raw = os.environ.get("HERMES_WEBUI_STATE_DIR")
+    if raw:
+        return Path(raw).expanduser()
+    home = Path(os.environ.get("HERMES_HOME") or "~/.hermes").expanduser()
+    return home / "webui"
+
+
+def _local_settings_path():
+    raw = os.environ.get("HERMES_WEBUI_SETTINGS_FILE")
+    if raw:
+        return Path(raw).expanduser()
+    return _hermes_state_dir() / "settings.json"
+
+
+def _read_local_settings():
+    try:
+        data = json.loads(_local_settings_path().read_text())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_local_settings(values):
+    path = _local_settings_path()
+    current = _read_local_settings()
+    current.update(values)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".lunkagent.tmp")
+        tmp.write_text(json.dumps(current, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        return None, str(exc)[:300]
+    return current, ""
+
+
+def _settings_values(body):
+    """Accept a direct settings object or a small wrapper around one."""
+    if not isinstance(body, dict):
+        return {}
+    out = {}
+    for key in ("settings", "config", "values", "patch"):
+        nested = body.get(key)
+        if isinstance(nested, dict):
+            out.update(nested)
+    if out:
+        for key, value in body.items():
+            if key not in ("settings", "config", "values", "patch",
+                           "ok", "reason", "status", "source"):
+                out.setdefault(key, value)
+        return out
+    name = body.get("key") or body.get("name")
+    if isinstance(name, str) and "value" in body:
+        return {name: body["value"]}
+    return {k: v for k, v in body.items()
+            if k not in ("ok", "reason", "status", "source")}
+
+
+def _settings_response():
+    status, data, err = _webui_call("GET", "/api/settings", timeout=15)
+    if _upstream_ok(status, data, err) and isinstance(data, dict):
+        out = dict(data)
+        out["ok"] = True
+        out["settings"] = data
+        out["options"] = data
+        out["values"] = data
+        return out, 200
+    #When the WebUI is offline, the service can still show its settings file.
+    fallback = (not err or status in (0, 404, 405, 501) or status >= 500)
+    local = _read_local_settings() if fallback else {}
+    if local:
+        out = dict(local)
+        out["ok"] = True
+        out["settings"] = local
+        out["options"] = local
+        out["values"] = local
+        out["source"] = "local"
+        out["reason"] = _upstream_reason(data, err, status)
+        return out, 200
+    return {"ok": False, "reason": _upstream_reason(data, err, status),
+            "settings": {}}, 200
+
+
+def _config_response():
+    settings, _ = _settings_response()
+    values = settings.get("settings") if isinstance(settings, dict) else {}
+    if not isinstance(values, dict):
+        values = {}
+    out = dict(values)
+    out["ok"] = bool(settings.get("ok"))
+    out["cwd"] = str(active_workspace())
+    out["settings"] = values
+    out["options"] = values
+    out["config"] = values
+    if settings.get("reason"):
+        out["reason"] = settings["reason"]
+    if settings.get("source"):
+        out["source"] = settings["source"]
+    return out, 200
+
+
+def _settings_get_one(key):
+    data, _ = _settings_response()
+    values = data.get("settings") if isinstance(data, dict) else {}
+    if not isinstance(values, dict) or key not in values:
+        return {"ok": False, "reason": "unknown setting", "key": key}, 404
+    return {"ok": True, "key": key, "value": values[key],
+            key: values[key]}, 200
+
+
+def _settings_update(body):
+    values = _settings_values(body)
+    model = None
+    provider = None
+    for key in ("default_model", "active_model", "model"):
+        if isinstance(values.get(key), str) and values[key].strip():
+            model = values.pop(key).strip()
+            break
+    for key in ("default_model_provider", "provider", "provider_id"):
+        if isinstance(values.get(key), str) and values[key].strip():
+            provider = values.pop(key).strip()
+            break
+    new_cwd = ""
+    for key in ("cwd", "workspace", "working_directory"):
+        if isinstance(values.get(key), str) and values[key].strip():
+            new_cwd = values.pop(key).strip()
+            break
+    global ACTIVE_CWD
+    if new_cwd:
+        try:
+            candidate = Path(new_cwd).expanduser().resolve()
+        except (OSError, ValueError):
+            return {"ok": False, "reason": "bad workspace"}, 400
+        if not candidate.is_dir():
+            return {"ok": False, "reason": "no such folder"}, 400
+        ACTIVE_CWD = str(candidate)
+
+    result = {"ok": True}
+    if model:
+        answer, code = _model_update({"model": model, "provider": provider})
+        result.update(answer)
+        if code >= 400 or answer.get("ok") is False:
+            result["ok"] = False
+    if values:
+        status, data, err = _webui_call("POST", "/api/settings", values,
+                                        timeout=30)
+        if _upstream_ok(status, data, err) and isinstance(data, dict):
+            result.update(data)
+            result["ok"] = bool(result.get("ok", True))
+            result["settings"] = data
+        else:
+            fallback = (not err or status in (0, 404, 405, 501)
+                        or status >= 500)
+            saved = None
+            if fallback:
+                saved, local_err = _write_local_settings(values)
+            if saved is None:
+                result["ok"] = False
+                result["reason"] = _upstream_reason(data, err, status)
+                if fallback and local_err:
+                    result["reason"] += f"; {local_err}"
+                return result, (status if 400 <= status < 500 else 502)
+            result["settings"] = saved
+            result["source"] = "local"
+            if err or status >= 400:
+                result["reason"] = _upstream_reason(data, err, status)
+    if not values and not model:
+        settings, _ = _settings_response()
+        result.update(settings)
+        result["ok"] = bool(settings.get("ok", True))
+    result["cwd"] = str(active_workspace())
+    return result, 200
+
+
+def _settings_update_one(key, body):
+    if isinstance(body, dict) and "value" in body:
+        value = body["value"]
+    elif isinstance(body, dict) and key in body:
+        value = body[key]
+    else:
+        value = body
+    return _settings_update({key: value})
+
+
+def _model_rows(data):
+    """Flatten the WebUI catalog into stable id/label/provider rows."""
+    rows = []
+    groups = data.get("groups") if isinstance(data, dict) else None
+    sources = list(groups) if isinstance(groups, list) else []
+    if not sources and isinstance(data, dict) and isinstance(data.get("data"), list):
+        sources.extend(data["data"])
+    if not sources and isinstance(data, dict) and isinstance(data.get("models"), list):
+        sources.extend(data["models"])
+    for group in sources:
+        if isinstance(group, dict) and isinstance(group.get("models"), list):
+            provider = group.get("provider") or group.get("provider_id") or ""
+            provider_id = group.get("provider_id") or ""
+            for model in group["models"]:
+                if isinstance(model, dict):
+                    model_id = (model.get("id") or model.get("name")
+                                or model.get("model") or "")
+                    row = dict(model)
+                else:
+                    model_id, row = str(model or ""), {}
+                model_id = str(model_id).strip()
+                if not model_id:
+                    continue
+                row.setdefault("id", model_id)
+                row.setdefault("label", model_id)
+                if provider:
+                    row.setdefault("provider", provider)
+                if provider_id:
+                    row.setdefault("provider_id", provider_id)
+                rows.append(row)
+        elif isinstance(group, dict) and (group.get("id") or group.get("name")):
+            model_id = str(group.get("id") or group.get("name")).strip()
+            row = dict(group)
+            row.setdefault("id", model_id)
+            row.setdefault("label", model_id)
+            rows.append(row)
+        elif isinstance(group, str) and group.strip():
+            rows.append({"id": group.strip(), "label": group.strip()})
+    seen, unique = set(), []
+    for row in rows:
+        key = (row.get("id"), row.get("provider_id") or row.get("provider"))
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    return unique
+
+
+def _models_payload(data):
+    out = dict(data) if isinstance(data, dict) else {}
+    rows = _model_rows(out)
+    out["ok"] = True
+    if not isinstance(out.get("models"), list):
+        out["models"] = rows
+    ids = [str(row.get("id")) for row in rows if row.get("id")]
+    if not ids and isinstance(out.get("models"), list):
+        ids = [str(m.get("id") if isinstance(m, dict) else m)
+               for m in out["models"] if m]
+    out["model_ids"] = list(dict.fromkeys(ids))
+    out["ids"] = out["model_ids"]
+    out["available_models"] = rows
+    out["available"] = out["model_ids"]
+    out.setdefault("active_model", out.get("default_model"))
+    out.setdefault("active_provider", out.get("active_provider"))
+    return out
+
+
+def _local_models():
+    path = _hermes_state_dir() / "models_cache.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _models_response():
+    status, data, err = _webui_call("GET", "/api/models", timeout=30)
+    if _upstream_ok(status, data, err) and isinstance(data, list):
+        data = {"models": data}
+    if _upstream_ok(status, data, err) and isinstance(data, dict):
+        return _models_payload(data), 200
+    fallback = (not err or status in (0, 404, 405, 501) or status >= 500)
+    local = _local_models() if fallback else None
+    if local:
+        out = _models_payload(local)
+        out["source"] = "local"
+        out["reason"] = _upstream_reason(data, err, status)
+        return out, 200
+    return {"ok": False, "reason": _upstream_reason(data, err, status),
+            "models": [], "model_ids": [], "groups": [],
+            "available_models": []}, 200
+
+
+def _model_success(data, model, provider=""):
+    out = dict(data) if isinstance(data, dict) else {}
+    out["ok"] = True
+    out["model"] = str(out.get("model") or model)
+    if provider:
+        out["provider"] = str(out.get("provider") or provider)
+    if out.get("provider"):
+        out["active_provider"] = out["provider"]
+    out["active_model"] = out["model"]
+    out.setdefault("default_model", out["model"])
+    return out, 200
+
+
+def _model_error(data, err, status, model, provider=""):
+    out = {"ok": False, "reason": _upstream_reason(data, err, status),
+           "model": model}
+    if provider:
+        out["provider"] = provider
+    if isinstance(data, dict):
+        for key, value in data.items():
+            out.setdefault(key, value)
+    out["ok"] = False
+    code = status if 400 <= status < 500 else 502
+    return out, code
+
+
+def _model_update(body):
+    if not isinstance(body, dict):
+        body = {}
+    model = (body.get("model") or body.get("model_id") or body.get("id")
+             or body.get("name") or body.get("active_model"))
+    provider = (body.get("provider") or body.get("provider_id")
+                or body.get("default_model_provider") or "")
+    if isinstance(model, dict):
+        provider = provider or model.get("provider") or model.get("provider_id") or ""
+        model = model.get("id") or model.get("name") or model.get("model")
+    model = str(model or "").strip()
+    provider = str(provider or "").strip()
+    if not model:
+        return {"ok": False, "reason": "model is required"}, 400
+    scope = str(body.get("scope") or "main").strip() or "main"
+    task = str(body.get("task") or "").strip()
+    advanced = body.get("advanced")
+
+    payload = {"scope": scope, "model": model}
+    if provider:
+        payload["provider"] = provider
+    if task:
+        payload["task"] = task
+    if advanced is not None:
+        payload["advanced"] = advanced
+    status, data, err = _webui_call("POST", "/api/model/set", payload,
+                                    timeout=30)
+    if _upstream_ok(status, data, err):
+        return _model_success(data, model, provider)
+    first = (status, data, err)
+    if scope == "auxiliary":
+        return _model_error(data, err, status, model, provider)
+
+    missing = (not err or status in (0, 404, 405, 501) or status >= 500
+               or (isinstance(data, dict) and data.get("ok") is False))
+    if not missing:
+        return _model_error(data, err, status, model, provider)
+
+    default_body = {"model": model}
+    if provider:
+        default_body["provider"] = provider
+    if advanced is not None:
+        default_body["advanced"] = advanced
+    status2, data2, err2 = _webui_call("POST", "/api/default-model",
+                                       default_body, timeout=30)
+    if _upstream_ok(status2, data2, err2):
+        return _model_success(data2, model, provider)
+
+    #Older WebUIs only expose default_model through /api/settings.
+    settings_body = {"default_model": model}
+    if provider:
+        settings_body["default_model_provider"] = provider
+    status3, data3, err3 = _webui_call("POST", "/api/settings", settings_body,
+                                       timeout=30)
+    if (_upstream_ok(status3, data3, err3)
+            and (not isinstance(data3, dict)
+                 or not data3.get("default_model")
+                 or str(data3.get("default_model")) == model)):
+        return _model_success(data3, model, provider)
+    return _model_error(data, err, status, model, provider)
+
+
+def active_workspace(cwd=""):
+    """The folder the current job or caller uses as its workspace root."""
+    raw = str(cwd or "").strip()
+    if not raw:
+        job = getattr(ORCH, "job", None) if ORCH is not None else None
+        if job and job.get("cwd"):
+            raw = str(job["cwd"])
+        elif ACTIVE_CWD:
+            raw = ACTIVE_CWD
+        else:
+            raw = str(REPO)
+    return Path(raw).expanduser().resolve()
+
+
+def _safe_workspace_path(root, rel):
+    try:
+        path = (root / str(rel or "")).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None, "bad path"
+    if path != root and root not in path.parents:
+        return None, "outside the workspace"
+    return path, ""
+
+
+def _workspace_entry(root, path):
+    rel = path.relative_to(root).as_posix()
+    is_dir = path.is_dir()
+    try:
+        stat = path.stat()
+        size = stat.st_size
+        mtime = stat.st_mtime
+    except OSError:
+        size, mtime = 0, 0
+    kind = "dir" if is_dir else "file"
+    return {"name": path.name or ".", "path": rel, "type": kind,
+            "kind": kind, "is_dir": is_dir, "is_directory": is_dir,
+            "is_file": not is_dir, "size": size, "mtime": mtime}
+
+
+def _list_workspace(root, path):
+    entries = []
+    try:
+        children = sorted(path.iterdir(),
+                          key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError:
+        return entries
+    for child in children:
+        try:
+            real = child.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if real != root and root not in real.parents:
+            continue
+        try:
+            entries.append(_workspace_entry(root, child))
+        except (OSError, ValueError):
+            continue
+    return entries
+
+
+def _query_first(query, *keys):
+    for key in keys:
+        if query.get(key):
+            return query[key][0]
+    return ""
+
+
+def _repo_files_response(cwd, path=None):
+    """List a workspace directory, or the tracked files for compatibility."""
+    try:
+        root = active_workspace(cwd)
+    except (OSError, RuntimeError, ValueError):
+        return {"ok": False, "reason": "bad folder"}, 400
+    if not root.is_dir():
+        return {"ok": False, "reason": "no such folder"}, 404
+    rel = str(path or "").strip()
+    if rel in ("", "."):
+        entries = _list_workspace(root, root)
+        names = [n for n in git(root, "ls-files").stdout.split("\n") if n]
+        for line in git(root, "status", "--porcelain",
+                        "-uall").stdout.splitlines():
+            if len(line) > 3 and line[3:]:
+                names.append(line[3:])
+        if not names:
+            #A plain folder is a workspace too, so walk it without git.
+            for item in sorted(root.rglob("*")):
+                try:
+                    child = item.relative_to(root)
+                except ValueError:
+                    continue
+                if ".git" in child.parts or ".worktrees" in child.parts:
+                    continue
+                if item.is_file():
+                    names.append(child.as_posix())
+                if len(names) >= 2000:
+                    break
+        directories = [e["path"] for e in entries if e["is_dir"]]
+        direct_files = [e["path"] for e in entries if e["is_file"]]
+        return {"ok": True, "root": str(root), "path": rel,
+                "entries": entries, "children": entries, "items": entries,
+                "directories": directories, "dirs": directories,
+                "direct_files": direct_files,
+                "names": [e["name"] for e in entries],
+                "files": sorted(set(names))[:2000]}, 200
+
+    target, err = _safe_workspace_path(root, rel)
+    if err:
+        return {"ok": False, "reason": err}, 400
+    if target is None or not target.exists():
+        return {"ok": False, "reason": "no such folder"}, 404
+    if target.is_file():
+        entry = _workspace_entry(root, target)
+        return {"ok": True, "root": str(root), "path": entry["path"],
+                "entries": [entry], "children": [entry], "items": [entry],
+                "directories": [],
+                "dirs": [], "direct_files": [entry["path"]],
+                "names": [entry["name"]], "files": [entry["path"]]}, 200
+    if not target.is_dir():
+        return {"ok": False, "reason": "not a folder"}, 404
+    entries = _list_workspace(root, target)
+    directories = [e["path"] for e in entries if e["is_dir"]]
+    files = [e["path"] for e in entries if e["is_file"]]
+    return {"ok": True, "root": str(root),
+            "path": target.relative_to(root).as_posix(),
+            "entries": entries, "children": entries, "items": entries,
+            "directories": directories, "dirs": directories,
+            "direct_files": files, "names": [e["name"] for e in entries],
+            "files": files}, 200
+
+
+def repo_files(cwd, path=None):
+    """Backward-compatible payload-only wrapper around the listing."""
+    return _repo_files_response(cwd, path)[0]
+
+
+def read_repo_file(cwd, rel):
+    """One file inside the workspace, path-guarded and size-capped."""
+    try:
+        root = active_workspace(cwd)
+    except (OSError, RuntimeError, ValueError):
+        return None, "bad folder"
+    path, err = _safe_workspace_path(root, rel)
+    if err:
+        return None, err
+    if path is None or not path.is_file():
+        return None, "not a file"
+    try:
+        if path.stat().st_size > 512 * 1024:
+            return None, "file too large"
+        return path.read_text(), ""
+    except (OSError, UnicodeDecodeError):
+        return None, "not text"
+
+
+def _workspace_read_response(cwd, rel):
+    rel = str(rel or "").strip()
+    if not rel:
+        return {"ok": False, "reason": "path is required"}, 400
+    text, err = read_repo_file(cwd, rel)
+    if err:
+        code = 400 if err in ("outside the workspace", "bad folder") else 404
+        return {"ok": False, "reason": err}, code
+    try:
+        root = active_workspace(cwd)
+        path, _ = _safe_workspace_path(root, rel)
+        entry = _workspace_entry(root, path)
+    except (OSError, RuntimeError, ValueError):
+        entry = {}
+    out = {"ok": True, "text": text, "path": rel, "root": str(root)}
+    if entry:
+        out.update({k: entry[k] for k in ("size", "mtime")})
+    return out, 200
+
+
+SETTINGS_READ_PATHS = {
+    "/api/v1/settings", "/api/v1/config", "/api/v1/config/settings",
+    "/api/v1/webui/settings", "/api/v1/webui/config",
+    "/api/v1/hermes/settings", "/api/v1/hermes/config",
+}
+SETTINGS_WRITE_PATHS = {
+    "/api/v1/settings", "/api/v1/config", "/api/v1/config/settings",
+    "/api/v1/webui/settings", "/api/v1/webui/config",
+    "/api/v1/hermes/settings", "/api/v1/hermes/config",
+}
+MODEL_READ_PATHS = {
+    "/api/v1/models", "/api/v1/model", "/api/v1/models/available",
+    "/api/v1/models/list", "/api/v1/models/current", "/api/v1/model/active",
+    "/api/v1/settings/model", "/api/v1/config/model",
+    "/api/v1/webui/models", "/api/v1/hermes/models",
+}
+MODEL_WRITE_PATHS = {
+    "/api/v1/model", "/api/v1/model/set", "/api/v1/model/switch",
+    "/api/v1/models", "/api/v1/models/set", "/api/v1/models/switch",
+    "/api/v1/default-model", "/api/v1/webui/model",
+    "/api/v1/hermes/model", "/api/v1/settings/model",
+    "/api/v1/config/model",
+}
+FILE_LIST_PATHS = {
+    "/api/v1/files", "/api/v1/files/list", "/api/v1/workspace",
+    "/api/v1/workspace/files", "/api/v1/dir", "/api/v1/dirs",
+    "/api/v1/directory", "/api/v1/browse", "/api/v1/file/list",
+}
+FILE_READ_PATHS = {
+    "/api/v1/files/read", "/api/v1/file", "/api/v1/file/read",
+    "/api/v1/workspace/file", "/api/v1/workspace/read",
+    "/api/v1/files/content",
+}
+
+
+def _settings_key(path):
+    for prefix in ("/api/v1/settings/", "/api/v1/config/settings/",
+                   "/api/v1/config/", "/api/v1/hermes/settings/"):
+        if path.startswith(prefix):
+            key = path[len(prefix):].strip("/")
+            if key:
+                return key
+    return None
 
 
 def save_snapshot(job, snap):
@@ -792,34 +1434,6 @@ def job_report(job, plan, agents, ok, verify_note):
     return "\n".join(lines[:40])
 
 
-def repo_files(cwd):
-    """Tracked files plus untracked but not ignored ones."""
-    root = Path(cwd).expanduser().resolve()
-    if not root.is_dir():
-        return {"ok": False, "reason": "no such folder"}
-    names = [n for n in git(root, "ls-files").stdout.split("\n") if n]
-    for line in git(root, "status", "--porcelain", "-uall").stdout.splitlines():
-        if len(line) > 3 and line[3:]:
-            names.append(line[3:])
-    return {"ok": True, "root": str(root), "files": sorted(set(names))[:2000]}
-
-
-def read_repo_file(cwd, rel):
-    """One file inside the repo, path-guarded and size-capped."""
-    root = Path(cwd).expanduser().resolve()
-    path = (root / str(rel)).resolve()
-    if path != root and root not in path.parents:
-        return None, "outside the repo"
-    if not path.is_file():
-        return None, "not a file"
-    if path.stat().st_size > 512 * 1024:
-        return None, "file too large"
-    try:
-        return path.read_text(), ""
-    except (OSError, UnicodeDecodeError):
-        return None, "not text"
-
-
 def vault_file(rel):
     """Resolve a vault path and refuse anything outside the vault."""
     root = Path(VAULT).expanduser().resolve() if VAULT else None
@@ -876,7 +1490,8 @@ class Handler(BaseHTTPRequestHandler):
     def cors(self):
         """Allow the desktop and iOS shells, which run on their own origin."""
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods",
+                         "GET, POST, PUT, PATCH, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     def send_json(self, obj, code=200):
@@ -904,8 +1519,16 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/v1/job":
             sid = parse_qs(url.query).get("session_id", [""])[0]
             return self.send_json(ORCH.transcript(sid))
-        if url.path == "/api/v1/config":
-            return self.send_json({"ok": True, "cwd": str(REPO)})
+        if url.path in SETTINGS_READ_PATHS:
+            payload, code = _config_response()
+            return self.send_json(payload, code)
+        settings_key = _settings_key(url.path)
+        if settings_key is not None:
+            payload, code = _settings_get_one(settings_key)
+            return self.send_json(payload, code)
+        if url.path in MODEL_READ_PATHS:
+            payload, code = _models_response()
+            return self.send_json(payload, code)
         if url.path == "/api/v1/usage":
             return self.send_json(usage())
         if url.path == "/api/v1/vault":
@@ -920,17 +1543,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": False, "reason": "not a file"}, 404)
             return self.send_json({"ok": True, "path": rel,
                                    "text": p.read_text(errors="replace")})
-        if url.path == "/api/v1/files":
-            return self.send_json(repo_files(
-                parse_qs(url.query).get("cwd", [""])[0] or str(REPO)))
-        if url.path == "/api/v1/files/read":
+        if url.path in FILE_LIST_PATHS:
             q = parse_qs(url.query)
-            text, err = read_repo_file(q.get("cwd", [""])[0] or str(REPO),
-                                       q.get("path", [""])[0])
-            if err:
-                return self.send_json({"ok": False, "reason": err},
-                                      400 if err == "outside the repo" else 404)
-            return self.send_json({"ok": True, "text": text})
+            payload, code = _repo_files_response(
+                _query_first(q, "cwd", "workspace", "root"),
+                _query_first(q, "path", "dir", "directory"))
+            return self.send_json(payload, code)
+        if url.path in FILE_READ_PATHS:
+            q = parse_qs(url.query)
+            payload, code = _workspace_read_response(
+                _query_first(q, "cwd", "workspace", "root"),
+                _query_first(q, "path", "file", "name"))
+            return self.send_json(payload, code)
         if url.path == "/api/v1/stream":
             try:
                 after = int(parse_qs(url.query).get("after_event_id", ["0"])[0])
@@ -973,6 +1597,38 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
         except (ValueError, TypeError):
             body = {}
+        if path in SETTINGS_WRITE_PATHS:
+            payload, code = _settings_update(body)
+            return self.send_json(payload, code)
+        if path in MODEL_WRITE_PATHS:
+            if body.get("refresh") or body.get("action") == "refresh":
+                provider = str(body.get("provider") or "")
+                if provider:
+                    payload, code = _webui_call(
+                        "POST", "/api/models/refresh", {"provider": provider})
+                    if code and not payload:
+                        payload = {"ok": False, "reason": "webui unreachable"}
+                    elif isinstance(payload, dict):
+                        payload.setdefault("ok", 200 <= code < 300)
+                    return self.send_json(payload, code or 502)
+                payload, code = _models_response()
+                return self.send_json(payload, code)
+            payload, code = _model_update(body)
+            return self.send_json(payload, code)
+        settings_key = _settings_key(path)
+        if settings_key is not None:
+            payload, code = _settings_update_one(settings_key, body)
+            return self.send_json(payload, code)
+        if path in FILE_LIST_PATHS:
+            payload, code = _repo_files_response(
+                str(body.get("cwd") or body.get("workspace") or ""),
+                str(body.get("path") or body.get("dir") or ""))
+            return self.send_json(payload, code)
+        if path in FILE_READ_PATHS:
+            payload, code = _workspace_read_response(
+                str(body.get("cwd") or body.get("workspace") or ""),
+                str(body.get("path") or body.get("file") or ""))
+            return self.send_json(payload, code)
         if path == "/api/v1/chat/send":
             return self.send_json(ORCH.send(body))
         if path == "/api/v1/vault/file":
@@ -1024,6 +1680,10 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             self.close_connection = True
+
+    do_PUT = do_POST
+    do_PATCH = do_POST
+
 
 def main():
     global ORCH
