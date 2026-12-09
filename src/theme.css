@@ -50,6 +50,43 @@ body {
   border: 1px solid rgba(120, 145, 200, 0.16);
 }
 
+/*Side rails: compact by default, expanded to the full panel on demand*/
+.rail {
+  transition: width 180ms ease;
+}
+
+.rail-compact {
+  width: 46px;
+  min-width: 46px;
+}
+
+.rail-wide {
+  width: 300px;
+  min-width: 300px;
+}
+
+/*Compact rail name, one letter per line*/
+.rail-letters {
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  letter-spacing: 0.3em;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  text-transform: uppercase;
+  user-select: none;
+}
+
+.rail-toggle {
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail {
+    transition: none;
+  }
+}
+
 .glow {
   box-shadow: 0 0 0 1px rgba(91, 140, 255, 0.25), 0 10px 40px -12px rgba(91, 140, 255, 0.55);
 }
