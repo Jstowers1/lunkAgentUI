@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Msg } from "../api";
+import Markdown from "./Markdown";
 
 type Props = {
   messages: Msg[];
@@ -61,16 +62,16 @@ export default function Chat({
               key={i}
               className={
                 m.role === "user"
-                  ? "self-end max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-gradient-to-br from-accent/30 to-violet/25 px-3.5 py-2 text-[13px] leading-relaxed text-fg"
-                  : "self-start max-w-full whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg/85"
+                  ? "self-end max-w-[85%] break-words rounded-2xl rounded-br-sm bg-gradient-to-br from-accent/30 to-violet/25 px-3.5 py-2 text-[13px] leading-relaxed text-fg"
+                  : "self-start max-w-full break-words text-[13px] leading-relaxed text-fg/85"
               }
             >
-              {m.content}
+              <Markdown text={m.content} />
             </div>
           ))}
           {streaming && (
-            <div className="self-start max-w-full whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg/85">
-              {streaming}
+            <div className="self-start max-w-full break-words text-[13px] leading-relaxed text-fg/85">
+              <Markdown text={streaming} />
               <span className="ml-0.5 inline-block h-3 w-1 animate-pulse bg-accent align-middle" />
             </div>
           )}
