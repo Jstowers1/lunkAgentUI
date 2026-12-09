@@ -54,6 +54,32 @@ export type Transcript = {
 export type UsageRow = { provider: string; input: number; output: number; chats: number };
 export type Usage = { ok: boolean; reason?: string; providers?: UsageRow[] };
 
+/** One entry in the Hermes model picker.*/
+export type ModelOption = { id: string; label?: string };
+/** Models are grouped by provider in the Hermes API.*/
+export type ModelGroup = {
+  provider?: string;
+  provider_id?: string;
+  models?: ModelOption[];
+  extra_models?: ModelOption[];
+};
+export type ModelCatalog = {
+  active_provider?: string;
+  default_model?: string;
+  groups?: ModelGroup[];
+  aliases?: Record<string, string>;
+  configured_model_badges?: Record<string, unknown>;
+};
+/** Settings are open ended; the panel renders whatever Hermes returns.*/
+export type WebUISettings = Record<string, unknown>;
+export type WorkspaceTree = {
+  ok: boolean;
+  files?: string[];
+  root?: string;
+  reason?: string;
+};
+export type WorkspaceFile = { ok: boolean; text?: string; reason?: string };
+
 export type Config = {
   /** The one address the app talks to: the LunkAgent service. */
   server: string;
@@ -146,8 +172,46 @@ export const webui = {
     return post(`${base}/webui/api/session/new`, { workspace: workspace || undefined });
   },
   /*A fresh chat has no model yet; the default is what it will use.*/
-  models(base: string): Promise<{ default_model?: string }> {
+  models(base: string): Promise<ModelCatalog> {
     return req(`${base}/webui/api/models`);
+  },
+  /*All Hermes WebUI options, read through the same gateway.*/
+  settings(base: string): Promise<WebUISettings> {
+    return req(`${base}/webui/api/settings`);
+  },
+  saveSettings(base: string, patch: WebUISettings): Promise<WebUISettings> {
+    return post(`${base}/webui/api/settings`, patch);
+  },
+  /*Swap the model for one conversation.*/
+  setSessionModel(
+    base: string,
+    sessionId: string,
+    model: string,
+    provider?: string,
+  ): Promise<unknown> {
+    return post(`${base}/webui/api/session/update`, {
+      session_id: sessionId,
+      model,
+      ...(provider ? { model_provider: provider } : {}),
+    });
+  },
+  /*Swap the default model for new conversations.*/
+  async setDefaultModel(base: string, model: string, provider?: string): Promise<unknown> {
+    const body = {
+      scope: "main",
+      model,
+      provider: provider || "auto",
+    };
+    try {
+      return await post(`${base}/webui/api/default-model`, {
+        model,
+        provider: provider || undefined,
+      });
+    } catch (e) {
+      //Older and newer WebUI builds expose the same action under both names.
+      if (!String(e).includes("404")) throw e;
+      return post(`${base}/webui/api/model/set`, body);
+    }
   },
   start(
     base: string,
@@ -175,7 +239,13 @@ export const orch = {
   },
   send(
     base: string,
-    body: { prompt: string; cwd: string; session_id: string },
+    body: {
+      prompt: string;
+      cwd: string;
+      session_id: string;
+      planner_model?: string;
+      worker_model?: string;
+    },
   ): Promise<{ ok: boolean; job_id?: string; reason?: string; queued?: number }> {
     return post(`${base}/api/v1/chat/send`, { ...body, mode: "smart", action: "queue" });
   },
@@ -184,6 +254,16 @@ export const orch = {
   },
   usage(base: string): Promise<Usage> {
     return req(`${base}/api/v1/usage`);
+  },
+  files(base: string, cwd: string): Promise<WorkspaceTree> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return req(`${base}/api/v1/files${q}`);
+  },
+  file(base: string, cwd: string, path: string): Promise<WorkspaceFile> {
+    const q = new URLSearchParams();
+    if (cwd) q.set("cwd", cwd);
+    q.set("path", path);
+    return req(`${base}/api/v1/files/read?${q.toString()}`);
   },
   vaultTree(base: string): Promise<{ ok: boolean; files?: string[]; root?: string }> {
     return req(`${base}/api/v1/vault`);

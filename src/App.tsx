@@ -17,9 +17,12 @@ import {
 import Chat from "./components/Chat";
 import Header from "./components/Header";
 import Rail from "./components/Rail";
+import Models from "./components/Models";
 import Settings from "./components/Settings";
 import Setup from "./components/Setup";
 import { AgentView, PlannerView, VaultView } from "./components/Views";
+import WebUISettings from "./components/WebUISettings";
+import Workspace from "./components/Workspace";
 
 const SESSION_KEY = "lunkagent.session";
 
@@ -27,16 +30,13 @@ type View =
   | { kind: "chat" }
   | { kind: "planner" }
   | { kind: "agent"; index: number }
-  | { kind: "vault" };
+  | { kind: "vault" }
+  | { kind: "workspace" }
+  | { kind: "models" }
+  | { kind: "webui-settings" };
 
-async function openExternal(url: string) {
-  try {
-    const { openUrl } = await import("@tauri-apps/plugin-opener");
-    await openUrl(url);
-  } catch {
-    window.open(url, "_blank");
-  }
-}
+const PLANNER_MODEL_KEY = "lunkagent.plannerModel";
+const WORKER_MODEL_KEY = "lunkagent.workerModel";
 
 export default function App() {
   const [cfg, setCfg] = useState<Config>(() => configFromUrl() || loadConfig());
@@ -49,6 +49,12 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [smart, setSmartState] = useState(smartOn);
   const [model, setModel] = useState("");
+  const [plannerModel, setPlannerModel] = useState(
+    () => localStorage.getItem(PLANNER_MODEL_KEY) || "",
+  );
+  const [workerModel, setWorkerModel] = useState(
+    () => localStorage.getItem(WORKER_MODEL_KEY) || "",
+  );
   /*The folder comes from the service, so the user never types a path.*/
   const [cwd, setCwd] = useState("");
   const [error, setError] = useState("");
@@ -241,6 +247,8 @@ export default function App() {
             prompt: text,
             cwd: runCwd,
             session_id: sessionId,
+            planner_model: plannerModel || undefined,
+            worker_model: workerModel || undefined,
           });
           if (!res.ok) {
             setError(res.reason || "the pipeline is busy");
@@ -313,7 +321,7 @@ export default function App() {
         return false;
       }
     },
-    [cfg, smart, sessionId, state, refreshSessions],
+    [cfg, smart, sessionId, state, refreshSessions, plannerModel, workerModel],
   );
 
   const stop = useCallback(async () => {
@@ -407,8 +415,10 @@ export default function App() {
           setView({ kind: "chat" });
         }}
         onVault={() => setView({ kind: "vault" })}
+        onWorkspace={() => setView({ kind: "workspace" })}
+        onModels={() => setView({ kind: "models" })}
+        onWebuiSettings={() => setView({ kind: "webui-settings" })}
         onSettings={() => setSettingsOpen(true)}
-        onOpenWebui={() => void openExternal(`${cfg.server}/webui/`)}
       />
 
       <div className="relative flex min-h-0 flex-1">
@@ -444,6 +454,35 @@ export default function App() {
           )}
           {view.kind === "vault" && (
             <VaultView server={cfg.server} onBack={() => setView({ kind: "chat" })} />
+          )}
+          {view.kind === "workspace" && (
+            <Workspace
+              server={cfg.server}
+              cwd={state?.job?.cwd || cwd}
+              onBack={() => setView({ kind: "chat" })}
+            />
+          )}
+          {view.kind === "models" && (
+            <Models
+              server={cfg.server}
+              sessionId={sessionId}
+              model={model}
+              plannerModel={plannerModel}
+              workerModel={workerModel}
+              onChatModel={(next) => setModel(next)}
+              onPlannerModel={(next) => {
+                setPlannerModel(next);
+                localStorage.setItem(PLANNER_MODEL_KEY, next);
+              }}
+              onWorkerModel={(next) => {
+                setWorkerModel(next);
+                localStorage.setItem(WORKER_MODEL_KEY, next);
+              }}
+              onBack={() => setView({ kind: "chat" })}
+            />
+          )}
+          {view.kind === "webui-settings" && (
+            <WebUISettings server={cfg.server} onBack={() => setView({ kind: "chat" })} />
           )}
         </main>
 
