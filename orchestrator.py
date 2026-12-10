@@ -42,6 +42,17 @@ PLAN_TIMEOUT = float(os.environ.get("ORCH_PLAN_TIMEOUT", "600"))
 WORK_TIMEOUT = float(os.environ.get("ORCH_WORK_TIMEOUT", "1800"))
 VAULT = os.environ.get("ORCH_VAULT") or ""
 REPO = Path(__file__).resolve().parent
+DIST = REPO / "dist"
+STATIC_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".json": "application/json",
+    ".woff2": "font/woff2",
+}
 ACTIVE_CWD = os.environ.get("ORCH_WORKSPACE") or os.environ.get("ORCH_CWD") or ""
 NTFY = os.environ.get("NTFY_TOPIC", "")
 #Agent ids keep the planner (-1) separate from orchestrator reasoning (-2).
@@ -50,6 +61,9 @@ ORCH_AGENT = -2
 #Context is deliberately generous. These are safety valves, not UI clipping.
 CONTEXT_HISTORY_LIMIT = int(os.environ.get("ORCH_CONTEXT_HISTORY", "40"))
 CONTEXT_MESSAGE_CHARS = int(os.environ.get("ORCH_CONTEXT_MESSAGE_CHARS", "12000"))
+#The app only paints a tail, and one huge message must not stall the phone.
+MESSAGE_CHARS = int(os.environ.get("ORCH_MESSAGE_CHARS", "20000"))
+MESSAGE_TAIL = int(os.environ.get("ORCH_MESSAGE_TAIL", "300"))
 CONTEXT_PAGE_CHARS = int(os.environ.get("ORCH_CONTEXT_PAGE_CHARS", "60000"))
 VAULT_PAGE_LIMIT = int(os.environ.get("ORCH_VAULT_PAGES", "10"))
 VAULT_PAGE_LIST_LIMIT = int(os.environ.get("ORCH_VAULT_LIST_LIMIT", "2000"))
@@ -109,6 +123,73 @@ def with_model(args, model):
 #The app gets one API for the WebUI's settings and model catalog. These helpers
 #talk to the upstream WebUI on the server side, so the browser still needs only
 #this service's origin.
+def _session_tail(sid, limit):
+    """Last `limit` messages of a chat plus its header fields.
+
+    The WebUI takes about seven seconds to answer for a long chat because it
+    rebuilds the whole transcript, and the client only needs the tail. Reading
+    the session file costs milliseconds, so try it first and fall back to the
+    WebUI when the file is not there."""
+    path = None
+    if sid and "/" not in sid and "\\" not in sid and sid not in (".", ".."):
+        home = Path(os.environ.get("HOME") or Path.home())
+        path = home / ".hermes" / "webui" / "sessions" / (sid + ".json")
+    rows, head = None, {}
+    if path is not None and path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict):
+            inner = raw.get("session") if isinstance(raw.get("session"), dict) else raw
+            if isinstance(inner.get("messages"), list):
+                rows = inner["messages"]
+                head = inner
+    if rows is None:
+        return _session_tail_webui(sid, limit)
+    kept = []
+    for row in rows[-limit:]:
+        if not isinstance(row, dict):
+            continue
+        content = row.get("content")
+        if not isinstance(content, str):
+            content = "" if content is None else str(content)
+        kept.append({"role": row.get("role"), "content": content[:MESSAGE_CHARS]})
+    out = {"messages": kept, "total_messages": len(rows),
+           "truncated": len(rows) > len(kept)}
+    for key in ("session_id", "title", "model", "model_provider", "workspace",
+                "updated_at", "created_at"):
+        if head.get(key) is not None:
+            out[key] = head[key]
+    return out, "", 200
+
+
+def _session_tail_webui(sid, limit):
+    status, data, err = _webui_call(
+        "GET", "/api/session?session_id=" + quote(sid, safe=""), timeout=60)
+    if err or not isinstance(data, dict):
+        return None, err or "bad session payload", status
+    session = data.get("session")
+    if not isinstance(session, dict):
+        return None, "no session", status
+    rows = session.get("messages")
+    if not isinstance(rows, list):
+        rows = []
+    kept = []
+    for row in rows[-limit:]:
+        if not isinstance(row, dict):
+            continue
+        content = row.get("content")
+        if not isinstance(content, str):
+            content = "" if content is None else str(content)
+        kept.append({"role": row.get("role"), "content": content[:MESSAGE_CHARS]})
+    out = dict(session)
+    out["messages"] = kept
+    out["total_messages"] = len(rows)
+    out["truncated"] = len(rows) > len(kept)
+    return out, "", status
+
+
 def _webui_call(method, path, body=None, timeout=30):
     """Call the Hermes WebUI API and return (status, parsed_body, error)."""
     data = None
@@ -2788,6 +2869,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def static(self, path):
+        """Serve the built frontend, so a browser or the iOS shell gets the
+        same UI as the desktop binary. Unknown paths fall back to index.html."""
+        rel = path.lstrip("/") or "index.html"
+        target = (DIST / rel).resolve()
+        if DIST.resolve() != target and DIST.resolve() not in target.parents:
+            return self.send_json({"ok": False, "reason": "not found"}, 404)
+        if not target.is_file():
+            target = DIST / "index.html"
+        if not target.is_file():
+            return self.send_json(
+                {"ok": False, "reason": "no frontend build, run npm run build"}, 404)
+        body = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", STATIC_TYPES.get(
+            target.suffix, "application/octet-stream"))
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.cors()
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         url = urlparse(self.path)
         if url.path.startswith("/webui/"):
@@ -2795,6 +2898,19 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/v1/state":
             sid = parse_qs(url.query).get("session_id", [""])[0]
             return self.send_json(ORCH.state(sid))
+        if url.path == "/api/v1/messages":
+            q = parse_qs(url.query)
+            sid = _query_first(q, "session_id", "session", "id")
+            if not sid:
+                return self.send_json({"ok": False, "reason": "no session"}, 400)
+            try:
+                limit = int(_query_first(q, "limit") or MESSAGE_TAIL)
+            except ValueError:
+                limit = MESSAGE_TAIL
+            session, err, status = _session_tail(sid, max(1, min(limit, 2000)))
+            if session is None:
+                return self.send_json({"ok": False, "reason": err}, 404 if status == 404 else 502)
+            return self.send_json({"ok": True, "session": session})
         if url.path == "/api/v1/job":
             sid = parse_qs(url.query).get("session_id", [""])[0]
             return self.send_json(ORCH.transcript(sid))
@@ -2860,7 +2976,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 after = 0
             return self.stream(after)
-        self.send_json({"ok": False, "reason": "not found"}, 404)
+        #Anything that is not an API call is the frontend itself.
+        return self.static(url.path)
 
     def stream(self, cursor):
         self.send_response(200)

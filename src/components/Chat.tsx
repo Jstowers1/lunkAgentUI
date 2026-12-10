@@ -105,7 +105,7 @@ export default function Chat({
                 }
               }}
               placeholder="What should we build next?"
-              className="max-h-40 flex-1 resize-none bg-transparent text-[13px] leading-relaxed text-fg outline-none placeholder:text-mute/70"
+              className="max-h-40 min-w-0 flex-1 resize-none bg-transparent text-[13px] leading-relaxed text-fg outline-none placeholder:text-mute/70"
             />
             {busy ? (
               <button

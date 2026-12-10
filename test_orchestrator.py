@@ -263,10 +263,68 @@ def steer_case():
     print("steer ok")
 
 
+def tail_case():
+    """The tail endpoint reads a long chat from disk, not through the WebUI.
+
+    A five-megabyte session on disk is the case that made the phone crawl:
+    the WebUI took seven seconds to answer, the file takes milliseconds."""
+    session_dir = Path(tempfile.mkdtemp(prefix="orch-sess-")) / ".hermes" / "webui" / "sessions"
+    session_dir.mkdir(parents=True)
+    sid = "chatTail"
+    rows = [{"role": "user" if i % 2 else "assistant", "content": "m%d " % i + "x" * 200}
+            for i in range(900)]
+    (session_dir / (sid + ".json")).write_text(json.dumps(
+        {"session_id": sid, "title": "long chat", "model": "m", "messages": rows}))
+
+    bin_dir = Path(tempfile.mkdtemp(prefix="orch-bin-"))
+    db = Path(tempfile.mkdtemp(prefix="orch-db-")) / "events.db"
+    planner, worker = make_fake_agents(bin_dir, PLAN)
+    port = free_port()
+    home = session_dir.parent.parent.parent
+    env = dict(os.environ, ORCH_PORT=str(port), ORCH_BIND="127.0.0.1",
+               ORCH_DB=str(db), ORCH_PLAN_CMD=str(planner),
+               ORCH_WORK_CMD=str(worker), ORCH_MAX_AGENTS="4", NTFY_TOPIC="")
+    #The service reads $HOME/.hermes/webui/sessions, so point HOME at the fixture
+    env["HOME"] = str(home)
+    proc = subprocess.Popen([sys.executable, str(HERE / "orchestrator.py")],
+                            env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        wait_up(proc, base)
+        started = time.monotonic()
+        got = get(base + "/api/v1/messages?session_id=" + sid + "&limit=300")
+        spent = time.monotonic() - started
+        assert got["ok"], got
+        session = got["session"]
+        assert len(session["messages"]) == 300, len(session["messages"])
+        assert session["total_messages"] == 900, session["total_messages"]
+        assert session["truncated"] is True
+        assert session["messages"][-1]["content"].startswith("m899 "), session["messages"][-1]
+        assert session["title"] == "long chat", session
+        #The 900-row file is under 200 KB, so a slow answer means the WebUI path ran
+        assert spent < 1.0, "tail took %.2fs, so it did not read the file" % spent
+        #A path-shaped id must not escape the session directory
+        bad = get_raw(base + "/api/v1/messages?session_id=../../etc/passwd")
+        assert bad[0] != 200, bad
+        assert get_raw(base + "/api/v1/messages")[0] == 400, "missing session_id"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(session_dir.parent.parent.parent, ignore_errors=True)
+        shutil.rmtree(bin_dir, ignore_errors=True)
+        shutil.rmtree(db.parent, ignore_errors=True)
+    print("message tail ok")
+
+
 def run():
     duplicate_case()
     repair_case()
     steer_case()
+    tail_case()
     bin_dir = Path(tempfile.mkdtemp(prefix="orch-bin-"))
     db = Path(tempfile.mkdtemp(prefix="orch-db-")) / "events.db"
     repo = make_repo()

@@ -4,6 +4,8 @@ The app talks to one address: the LunkAgent service. It proxies the Hermes
 WebUI under /webui/, so the webview never hits a cross-origin wall.*/
 
 export type Msg = { role: string; content: string };
+/*A long chat is megabytes from the WebUI. The service sends this tail instead.*/
+export const MESSAGE_TAIL = 300;
 export type SessionRow = {
   session_id: string;
   title?: string;
@@ -161,6 +163,17 @@ export const webui = {
     type Out = { session: { messages?: Msg[]; model?: string; title?: string } };
     //An empty id is the moment before a new chat lands, not an error
     if (!id) return Promise.resolve({ session: {} });
+    //Our own tail endpoint keeps a long chat small; the WebUI fallback sends all
+    return req<{ ok?: boolean; session?: Out["session"] }>(
+      `${base}/api/v1/messages?session_id=${encodeURIComponent(id)}&limit=${MESSAGE_TAIL}`,
+    )
+      .then((d) => (d && d.session ? { session: d.session } : this.sessionFull(base, id)))
+      .catch(() => this.sessionFull(base, id));
+  },
+  sessionFull(base: string, id: string): Promise<{
+    session: { messages?: Msg[]; model?: string; title?: string };
+  }> {
+    type Out = { session: { messages?: Msg[]; model?: string; title?: string } };
     //A chat that is not on disk yet is an empty chat, not a red error
     return req<Out>(`${base}/webui/api/session?session_id=${encodeURIComponent(id)}`)
       .catch((e): Out => {

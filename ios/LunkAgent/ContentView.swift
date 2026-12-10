@@ -101,13 +101,13 @@ struct SetupView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("LunkAgent")
                         .font(.largeTitle.bold())
-                    Text("Connect to a Hermes WebUI server")
+                    Text("Connect to the LunkAgent service on your Hermes host")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 .padding(.top, 20)
 
-                TextField("http://hostname:8787", text: $model.address)
+                TextField("http://host:8788", text: $model.address)
                     .textFieldStyle(.plain)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)

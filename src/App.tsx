@@ -35,6 +35,8 @@ import {
 import { vaultContextFor, type VaultContext } from "./vault";
 
 const SESSION_KEY = "lunkagent.session";
+//Long chats paint slowly past a few hundred rows, so keep the tail
+const MESSAGE_LIMIT = 300;
 
 type View =
   | { kind: "chat" }
@@ -265,7 +267,7 @@ export default function App() {
         if (label) setModel(label);
         setSessionId(id);
         localStorage.setItem(SESSION_KEY, id);
-        setMessages(normalize(detail.session?.messages || []));
+        setMessages(normalize(detail.session?.messages || []).slice(-MESSAGE_LIMIT));
         void refreshSessions();
       } catch (e) {
         if (alive) setError(String(e));
@@ -446,7 +448,7 @@ export default function App() {
           setStreaming("");
           try {
             const detail = await webui.session(cfg.server, sessionId);
-            setMessages(normalize(detail.session?.messages || []));
+            setMessages(normalize(detail.session?.messages || []).slice(-MESSAGE_LIMIT));
           } catch {
             if (answer) setMessages((m) => [...m, { role: "assistant", content: answer }]);
           }
