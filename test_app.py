@@ -14,11 +14,10 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
-
-from websockets.sync.client import connect
 
 HERE = Path(__file__).resolve().parent
 HOST = os.environ.get("LUNKAGENT_SERVER", "")
@@ -81,8 +80,175 @@ def new_session(cwd: str) -> str:
     return data.get("session_id") or data["session"]["session_id"]
 
 
+CELL_COUNT = 13
+TERMINAL = ("done", "failed")
+
+
+def cell_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def cell_get(url):
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+
+def cell_post(url, body):
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+
+def cell_git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args],
+                          capture_output=True, text=True)
+
+
+def cell_wait(proc, base, limit=20.0):
+    """Wait for the throwaway service, keeping its output when it dies."""
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        try:
+            return cell_get(base + "/api/v1/state")
+        except Exception:
+            if proc.poll() is not None:
+                raise AssertionError("service exited: " + proc.stdout.read())
+            time.sleep(0.1)
+    raise AssertionError("service did not start")
+
+
+def cell_agents(bin_dir: Path):
+    """A planner with thirteen cells and a worker with mixed outcomes."""
+    plan = {
+        "summary": "Thirteen cells finish without a 10/13 stall",
+        "tasks": [
+            {"title": f"Cell {i:02d}",
+             "brief": f"CELL {i:02d}: write cell_{i:02d}.txt"}
+            for i in range(CELL_COUNT)
+        ],
+        "verify": [],
+    }
+    planner = bin_dir / "plan-cells.sh"
+    planner.write_text("#!/bin/sh\ncat <<'EOF'\n"
+                       + json.dumps(plan) + "\nEOF\n")
+
+    worker = bin_dir / "work-cells.sh"
+    script = ["#!/bin/sh", 'prompt="$*"', 'case "$prompt" in']
+    #Finish ten at different speeds, then fail, no-op, and succeed. A stall
+    #at ten of thirteen leaves the last three running forever.
+    for i in range(10):
+        script.append(
+            f'  *"CELL {i:02d}"*) sleep {0.03 + i * 0.03:.2f}; '
+            f"printf '{i}\\n' > cell_{i:02d}.txt ;;")
+    script += [
+        '  *"CELL 10"*) sleep 1.10; echo "cell 10 failed on purpose" >&2; exit 7 ;;',
+        '  *"CELL 11"*) sleep 1.30; echo "cell 11 finished with no changes" ;;',
+        '  *"CELL 12"*) sleep 1.50; printf "12\\n" > cell_12.txt ;;',
+        '  *) echo "unknown cell" >&2; exit 9 ;;',
+        "esac",
+        "echo done",
+    ]
+    worker.write_text("\n".join(script) + "\n")
+    for path in (planner, worker):
+        path.chmod(0o755)
+    return planner, worker
+
+
+def thirteen_cells_case() -> None:
+    """13/13 cells must be terminal; a run that stops at 10/13 fails."""
+    bin_dir = Path(tempfile.mkdtemp(prefix="app-cells-bin-"))
+    db = Path(tempfile.mkdtemp(prefix="app-cells-db-")) / "events.db"
+    repo = Path(tempfile.mkdtemp(prefix="app-cells-repo-"))
+    cell_git(repo, "init", "-b", "main")
+    cell_git(repo, "config", "user.email", "t@t")
+    cell_git(repo, "config", "user.name", "t")
+    (repo / "README.md").write_text("base\n")
+    cell_git(repo, "add", "-A")
+    cell_git(repo, "commit", "-m", "base")
+    planner, worker = cell_agents(bin_dir)
+    port = cell_port()
+    env = dict(os.environ, ORCH_PORT=str(port), ORCH_BIND="127.0.0.1",
+               ORCH_DB=str(db), ORCH_PLAN_CMD=str(planner),
+               ORCH_PLAN_ARGS="", ORCH_WORK_CMD=str(worker),
+               ORCH_WORK_ARGS="", ORCH_MAX_AGENTS=str(CELL_COUNT),
+               NTFY_TOPIC="")
+    proc = subprocess.Popen([sys.executable, str(HERE / "orchestrator.py")],
+                            env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        cell_wait(proc, base)
+        res = cell_post(base + "/api/v1/chat/send",
+                        {"prompt": "run thirteen cells", "mode": "smart",
+                         "cwd": str(repo), "session_id": "cells"})
+        assert res.get("ok") is True, res
+
+        #Record progress so a run that reaches 10/13 and stops is diagnosable.
+        seen, state, terminal = set(), {}, 0
+        end = time.monotonic() + 90
+        while time.monotonic() < end:
+            state = cell_get(base + "/api/v1/state?session_id=cells")
+            agents = state.get("agents") or []
+            terminal = sum(a.get("status") in TERMINAL for a in agents)
+            seen.add((terminal, len(agents)))
+            if state.get("phase") in TERMINAL:
+                break
+            time.sleep(0.05)
+        agents = state.get("agents") or []
+        terminal = sum(a.get("status") in TERMINAL for a in agents)
+        if state.get("phase") not in TERMINAL:
+            raise AssertionError(
+                f"execution stalled at {terminal}/{CELL_COUNT} cells: "
+                f"phase={state.get('phase')} seen={sorted(seen)}")
+
+        assert len(agents) == CELL_COUNT, agents
+        #A stall leaves three running at 10/13; success is 13/13 terminal.
+        assert terminal == CELL_COUNT, (terminal, sorted(seen))
+        assert all(a.get("status") in TERMINAL for a in agents), agents
+        assert max((done for done, total in seen if total == CELL_COUNT),
+                   default=0) == CELL_COUNT, sorted(seen)
+        assert any(done > 10 for done, total in seen
+                   if total == CELL_COUNT), sorted(seen)
+        assert [a.get("status") for a in agents].count("done") == 12, agents
+        assert [a.get("status") for a in agents].count("failed") == 1, agents
+        assert state.get("phase") == "failed", state.get("phase")
+
+        #The failed and no-op cells are terminal without producing files, and
+        #the slow cell after the failure still landed.
+        assert not (repo / "cell_10.txt").exists(), "failed cell wrote output"
+        assert not (repo / "cell_11.txt").exists(), "no-op cell wrote output"
+        assert (repo / "cell_12.txt").read_text().strip() == "12"
+        for i in range(10):
+            assert (repo / f"cell_{i:02d}.txt").exists(), f"cell {i} not merged"
+
+        transcript = cell_get(base + "/api/v1/job?session_id=cells")
+        assert transcript["ok"], transcript
+        assert len(transcript["agents"]) == CELL_COUNT, transcript["agents"]
+        assert all(a.get("status") in TERMINAL for a in transcript["agents"])
+        print("cells ok: 13/13 terminal, advanced past 10/13")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(bin_dir, ignore_errors=True)
+        shutil.rmtree(db.parent, ignore_errors=True)
+        shutil.rmtree(repo, ignore_errors=True)
+
+
+def test_thirteen_cells() -> None:
+    """Pytest entry point: 13 cells must not stall at 10/13."""
+    thirteen_cells_case()
+
+
 class Cdp:
     def __init__(self, ws_url: str):
+        from websockets.sync.client import connect
         self.ws = connect(ws_url, max_size=None)
         self.n = 0
 
@@ -112,6 +278,7 @@ class Cdp:
 
 
 def main() -> None:
+    thirteen_cells_case()
     global HOST
     HOST = HOST or default_host()
     if not (HERE / "dist" / "index.html").is_file():
