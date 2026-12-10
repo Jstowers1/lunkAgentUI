@@ -37,7 +37,7 @@ WORK_CMD = os.environ.get("ORCH_WORK_CMD", "pi")
 WORK_ARGS = shlex.split(os.environ.get(
     "ORCH_WORK_ARGS",
     "--provider deeprelay --model deepseek-v4.1-flash --no-session --approve"))
-MAX_AGENTS = int(os.environ.get("ORCH_MAX_AGENTS", "4"))
+MAX_AGENTS = max(1, int(os.environ.get("ORCH_MAX_AGENTS", "4")))
 PLAN_TIMEOUT = float(os.environ.get("ORCH_PLAN_TIMEOUT", "600"))
 WORK_TIMEOUT = float(os.environ.get("ORCH_WORK_TIMEOUT", "1800"))
 VAULT = os.environ.get("ORCH_VAULT") or ""
@@ -2515,9 +2515,11 @@ def run_job(orch, job):
         if orch.stopped():
             return
 
-        #Worker phase: one worktree and one branch per task
+        #Worker phase: one worktree and one branch per task.
+        #MAX_AGENTS limits how many tasks run at once, not how many tasks
+        #the plan may contain. Every planned cell gets its own run.
         orch.set_phase("worker")
-        tasks = plan["tasks"][:MAX_AGENTS]
+        tasks = plan["tasks"]
         model = model_label(WORK_CMD, work_args)
         agents = []
         for i, task in enumerate(tasks):
@@ -2545,31 +2547,52 @@ def run_job(orch, job):
                     orch.emit("agent", steer.strip(), a["index"])
 
         def work(i, brief, path):
-            with orch.lock:
-                agents[i]["started"] = True
             prompt = ("%s\n\n## Assigned task\n%s" % (
                 render_context(ctx, worker=True), brief))
-            agents[i]["prompt"] = prompt
-            text, code = run_stream(
-                orch, split_cmd(WORK_CMD) + work_args + ["-p", prompt],
-                path, "agent", i, WORK_TIMEOUT)
             with orch.lock:
-                agents[i]["status"] = "done" if code == 0 else "failed"
-                #Keep the full run, not just a clipped last line.
-                agents[i]["log_tail"] = text
-                agents[i]["output"] = text
-                agents[i]["context_prompt"] = prompt
+                agents[i]["started"] = True
+                agents[i]["prompt"] = prompt
+            text, code = "", 1
+            try:
+                text, code = run_stream(
+                    orch, split_cmd(WORK_CMD) + work_args + ["-p", prompt],
+                    path, "agent", i, WORK_TIMEOUT)
+            except Exception as exc:
+                text = f"worker failed: {exc}"
+                orch.emit("error", f"worker {i} crashed: {exc}", i)
+            finally:
+                #Terminal state is recorded even when the worker raises, so
+                #the pool can never leave a cell stuck in "running".
+                with orch.lock:
+                    agents[i]["status"] = "done" if code == 0 else "failed"
+                    #Keep the full run, not just a clipped last line.
+                    agents[i]["log_tail"] = text
+                    agents[i]["output"] = text
+                    agents[i]["context_prompt"] = prompt
 
-        threads = [threading.Thread(
-            target=work,
-            args=(a["index"], tasks[a["index"]]["brief"],
-                  repo / ".worktrees" / f"agent-{a['index']}"),
-            daemon=True)
-            for a in agents if a["status"] == "running"]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        with orch.lock:
+            runnable = [a for a in agents if a["status"] == "running"]
+        #The pool caps parallelism. All runnable tasks are queued, so a plan
+        #larger than MAX_AGENTS still executes every cell to completion.
+        pool = ThreadPoolExecutor(max_workers=min(MAX_AGENTS, len(runnable))
+                                  or 1)
+        futures = {
+            pool.submit(work, a["index"], tasks[a["index"]]["brief"],
+                        repo / ".worktrees" / f"agent-{a['index']}"):
+            a["index"] for a in runnable}
+        try:
+            for future, i in futures.items():
+                try:
+                    future.result()
+                except Exception as exc:
+                    #A last-resort guard for faults outside work()'s try.
+                    with orch.lock:
+                        agents[i]["status"] = "failed"
+                        agents[i]["log_tail"] = f"worker failed: {exc}"
+                        agents[i]["output"] = agents[i]["log_tail"]
+                    orch.emit("error", f"worker {i} crashed: {exc}", i)
+        finally:
+            pool.shutdown(wait=True)
         if orch.stopped():
             return
 
@@ -2579,7 +2602,8 @@ def run_job(orch, job):
             path = repo / ".worktrees" / f"agent-{agent['index']}"
             title = tasks[agent["index"]]["title"]
             if not commit_worktree(path, title):
-                agent["status"] = "failed"
+                with orch.lock:
+                    agent["status"] = "failed"
                 orch.emit("error", f"commit failed for agent {agent['index']}",
                           agent["index"])
         for agent in agents:
@@ -2587,7 +2611,8 @@ def run_job(orch, job):
                 return
             branch = agent["branch"]
             if git(repo, "rev-parse", "--verify", branch).returncode != 0:
-                agent["status"] = "failed"
+                with orch.lock:
+                    agent["status"] = "failed"
                 orch.emit("error", f"no branch {branch}", agent["index"])
                 continue
             ok, why = merge_branch(repo, branch)
@@ -2605,7 +2630,8 @@ def run_job(orch, job):
             if ok:
                 orch.emit("validator", f"merged {branch}", agent["index"])
             else:
-                agent["status"] = "failed"
+                with orch.lock:
+                    agent["status"] = "failed"
                 orch.emit("error",
                           f"merge failed on {branch}: {why}; branch kept",
                           agent["index"])
