@@ -122,7 +122,11 @@ body {
 
 textarea {
   field-sizing: content;
+  width: 100%;
+  min-width: 0;
   max-width: 100%;
+  resize: none;
   overflow-x: hidden;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }

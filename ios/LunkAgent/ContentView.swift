@@ -35,14 +35,6 @@ struct ContentView: View {
     private var controls: some View {
         HStack(spacing: 8) {
             Spacer(minLength: 0)
-            PillButton(systemImage: "sidebar.right",
-                       label: "Workspace files panel",
-                       active: model.panelOpen) {
-                model.togglePanel()
-            }
-            PillButton(systemImage: "square.grid.2x2", label: "Panes") {
-                model.showPanes = true
-            }
             PillButton(systemImage: "arrow.clockwise", label: "Reload") {
                 model.reload()
             }

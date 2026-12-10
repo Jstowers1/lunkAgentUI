@@ -23,7 +23,15 @@ enum LunkAgentJS {
           var css = document.createElement('style');
           css.id = 'lunk-ios-css';
           css.textContent = 'html,body{background:#111827 !important;}' +
-                            'body{overscroll-behavior-y:none;}';
+                            'body{overscroll-behavior-y:none;}' +
+                            // Leave room for the two floating shell buttons that
+                            // sit over the page header at the top right.
+                            'header.safe-t > div{padding-right:104px;}' +
+                            // A long unbroken token inside the composer must
+                            // wrap, never scroll sideways under the caret.
+                            'textarea{overflow-x:hidden !important;white-space:pre-wrap;overflow-wrap:anywhere;}' +
+                            'pre{max-width:100%;overflow-x:auto;}' +
+                            'table{display:block;max-width:100%;overflow-x:auto;}';
           (document.head || el).appendChild(css);
         }
       } catch (e) {}

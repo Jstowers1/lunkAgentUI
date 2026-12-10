@@ -110,8 +110,8 @@ export default function Header(p: Props) {
 
   return (
     <header className="safe-t sticky top-0 z-30 shrink-0">
-      <div className="glass flex h-13 items-center gap-1.5 border-x-0 border-t-0 px-2 py-2">
-        <div className="relative">
+      <div className="glass flex h-13 min-w-0 items-center gap-1.5 border-x-0 border-t-0 px-2 py-2">
+        <div className="relative shrink-0">
           <button
             onClick={() => setMenu((v) => !v)}
             title="Menu"
@@ -139,7 +139,7 @@ export default function Header(p: Props) {
           )}
         </div>
 
-        <div className="relative">
+        <div className="relative shrink-0">
           <button
             onClick={() => setUsageOpen((v) => !v)}
             title="API usage"
@@ -192,11 +192,11 @@ export default function Header(p: Props) {
           )}
         </div>
 
-        <div className="relative min-w-0 flex-1">
+        <div className="relative min-w-0 flex-1 overflow-hidden">
           <button
             onClick={() => setPicker((v) => !v)}
-            className="mx-auto flex max-w-[440px] items-center gap-1.5 truncate rounded-xl px-3 py-1.5 text-[13px] font-semibold text-fg hover:bg-white/10"
-            title="Switch chat"
+            className="mx-auto flex w-full max-w-[440px] min-w-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-[13px] font-semibold text-fg hover:bg-white/10"
+            title={p.title || "Switch chat"}
           >
             <span className="truncate">{p.title || "New chat"}</span>
             <span className="text-mute">
