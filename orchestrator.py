@@ -2701,7 +2701,17 @@ def repair_merge(orch, repo, agent, brief, work_args=None):
 
 def run_job(orch, job):
     repo = Path(job["cwd"]).resolve()
-    plan_args = with_model(PLAN_ARGS, job.get("planner_model"))
+    planner_model = str(job.get("planner_model") or "")
+    #A pick saved for an older catalog is not a planner id. Drop it loudly
+    #instead of letting the harness answer "available models" and return no plan.
+    if planner_model and planner_model not in {r["id"] for r in _planner_models()}:
+        orch.emit("info", "planner model %s unavailable, using the service default"
+                  % planner_model)
+        planner_model = ""
+        #The rails label the run with this field, so record the model that ran.
+        with orch.lock:
+            job["planner_model"] = ""
+    plan_args = with_model(PLAN_ARGS, planner_model)
     work_args = with_model(WORK_ARGS, job.get("worker_model"))
     verify_note = ""
     try:
