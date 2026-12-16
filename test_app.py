@@ -354,7 +354,7 @@ def main() -> None:
 
         #New chat must actually open a fresh session, not silently do nothing
         cdp.js("[...document.querySelectorAll('button')]"
-               ".find(b=>b.innerText.trim()==='New chat').click()")
+               ".filter(b=>b.innerText.trim()==='New chat').pop().click()")
         made = cdp.until("(() => { const v = localStorage.getItem('lunkagent.session');"
                          " return v && v !== %s ? v : false; })()" % json.dumps(sid))
 
