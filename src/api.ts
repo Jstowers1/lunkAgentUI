@@ -99,7 +99,14 @@ export function trimBase(url: string): string {
   let u = url.trim();
   if (!u) return "";
   if (!/^https?:\/\//.test(u)) u = "http://" + u;
-  return u.replace(/\/+$/, "");
+  //The WebUI port answers 404 to every path the app calls: repair it here.
+  try {
+    const p = new URL(u);
+    if (p.port === "8787") p.port = "8788";
+    return p.toString().replace(/\/+$/, "");
+  } catch {
+    return u.replace(/\/+$/, "");
+  }
 }
 
 function blank(): Config {
@@ -118,7 +125,12 @@ export function configFromUrl(): Config | null {
 export function loadConfig(): Config {
   try {
     const raw = localStorage.getItem(CONFIG_KEY);
-    if (raw) return { ...blank(), ...JSON.parse(raw) };
+    if (raw) {
+      const cfg = { ...blank(), ...JSON.parse(raw) } as Config;
+      //A stored address from an older setup may point at the WebUI port.
+      cfg.server = trimBase(cfg.server);
+      return cfg;
+    }
   } catch {
     /* a broken value falls back to the setup screen */
   }
@@ -143,7 +155,12 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     headers: { Accept: "application/json", ...(init?.headers || {}) },
   });
   //The URL never reaches the screen: it names hosts the user does not need
-  if (!res.ok) throw new Error(`the server answered ${res.status}`);
+  if (!res.ok) {
+    if (res.status === 404) {
+      throw new Error("the server answered 404: that address is not the LunkAgent service (use port 8788)");
+    }
+    throw new Error(`the server answered ${res.status}`);
+  }
   return (await res.json()) as T;
 }
 
@@ -183,8 +200,12 @@ export const webui = {
         throw e;
       });
   },
+  /*The service answers {"session": {"session_id": ...}}; unwrap it here.*/
   create(base: string, workspace: string): Promise<{ session_id: string }> {
-    return post(`${base}/webui/api/session/new`, { workspace: workspace || undefined });
+    return post<{ session?: { session_id?: string }; session_id?: string }>(
+      `${base}/webui/api/session/new`,
+      { workspace: workspace || undefined },
+    ).then((r) => ({ session_id: r.session?.session_id || r.session_id || "" }));
   },
   /*A fresh chat has no model yet; the default is what it will use.*/
   models(base: string): Promise<ModelCatalog> {
@@ -246,6 +267,17 @@ export const webui = {
 };
 
 export const orch = {
+  version(base: string): Promise<{
+    ok: boolean;
+    update_available?: boolean;
+    reason?: string;
+    latest_version?: string;
+    current_version?: string;
+    current_sha?: string;
+    latest_sha?: string;
+  }> {
+    return req(`${base}/api/v1/version`);
+  },
   config(base: string): Promise<{ ok: boolean; cwd: string }> {
     return req(`${base}/api/v1/config`);
   },

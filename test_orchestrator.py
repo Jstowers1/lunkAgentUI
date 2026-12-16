@@ -374,8 +374,37 @@ def tail_case():
     print("message tail ok")
 
 
+def check_update():
+    """The Update button pulls a clean checkout and refuses a dirty one.
+
+    A dirty tree means an agent, or the user, has work in place; a pull there
+    could overwrite it, so the answer is 409 and no change on disk.
+    """
+    sys.path.insert(0, str(HERE))
+    import orchestrator as orch
+    root = Path(tempfile.mkdtemp(prefix="orch-upd-"))
+    origin = root / "origin.git"
+    work = root / "work"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(work)], check=True)
+    (work / "a.txt").write_text("a", encoding="utf-8")
+    for args in (["add", "-A"],
+                 ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a"],
+                 ["push", "-q", "-u", "origin", "HEAD"]):
+        subprocess.run(["git", "-C", str(work), *args], check=True)
+    (work / "b.txt").write_text("b", encoding="utf-8")
+    out, code = orch.run_update(work)
+    assert code == 409 and not out["ok"], (code, out)
+    (work / "b.txt").unlink()
+    out, code = orch.run_update(work)
+    assert code == 200 and out["ok"], (code, out)
+    shutil.rmtree(root, ignore_errors=True)
+    print("update ok: dirty tree refused, clean tree pulled")
+
+
 def run():
     check_parser()
+    check_update()
     duplicate_case()
     repair_case()
     steer_case()

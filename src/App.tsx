@@ -27,6 +27,7 @@ import Workspace from "./components/Workspace";
 import {
   APP_VERSION,
   REPO_URL,
+  UPDATE_URL,
   checkForUpdate,
   dismissUpdate,
   updateIsDismissed,
@@ -198,13 +199,26 @@ export default function App() {
     };
   }, [cfg.server, activeCwd, vaultRefresh]);
 
-  /*Check the published package version on launch, on focus, and manually.*/
+  /*Ask the service first: it compares commits, so an unchanged package
+    version does not mean there is nothing to pull. Fall back to the
+    published package when no service is set.*/
   const checkUpdates = useCallback(async (manual = false) => {
     const now = Date.now();
     if (!manual && now - updateCheck.current < 5 * 60 * 1000) return;
     updateCheck.current = now;
+    const live = cfg.server
+      ? await orchApi.version(cfg.server).catch(() => null)
+      : null;
     try {
-      const found = await checkForUpdate();
+      const found: AvailableUpdate | null = live?.update_available
+        ? {
+            version: String(live.latest_sha || live.latest_version || "new").slice(0, 7),
+            currentVersion: String(live.current_sha || live.current_version || "").slice(0, 7),
+            url: UPDATE_URL,
+            checkedAt: Date.now(),
+            notes: live.reason,
+          }
+        : await checkForUpdate();
       if (found && !updateIsDismissed(found.version)) {
         setUpdate(found);
         setUpdateStatus("");
@@ -212,12 +226,17 @@ export default function App() {
         if (manual) setNotice("");
       } else {
         setUpdate(null);
-        if (manual) setNotice(`LunkAgent is up to date (v${APP_VERSION}).`);
+        if (manual) {
+          const at = live?.ok
+            ? String(live.current_sha || live.current_version || APP_VERSION).slice(0, 7)
+            : APP_VERSION;
+          setNotice(`LunkAgent is up to date (${at}).`);
+        }
       }
     } catch {
       if (manual) setNotice("Could not reach the update server.");
     }
-  }, []);
+  }, [cfg.server]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void checkUpdates(false), 1200);
@@ -350,12 +369,16 @@ export default function App() {
       if (result?.ok) {
         setUpdateStatus(
           result.restart === false
-            ? "Update downloaded. Reload when you are ready."
-            : "Update downloaded. Restarting…",
+            ? "Update pulled and built. Reload when you are ready."
+            : "Host updated: pulled, rebuilt, restarting. This app reloads shortly.",
         );
         if (result.restart !== false) {
-          window.setTimeout(() => window.location.reload(), 1200);
+          window.setTimeout(() => window.location.reload(), 6000);
         }
+        return;
+      }
+      if (result && !result.ok) {
+        setUpdateError(result.reason || "The service refused the update.");
         return;
       }
 
@@ -513,10 +536,12 @@ export default function App() {
     if (!cfg.server) return;
     try {
       const made = await webui.create(cfg.server, cwd);
+      if (!made.session_id) throw new Error("the service made no session");
       pickSession(made.session_id);
       void refreshSessions();
     } catch (e) {
       setError(String(e));
+      setNotice(String(e));
     }
   }, [cfg, pickSession, refreshSessions]);
 

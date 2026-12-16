@@ -1277,6 +1277,59 @@ def check_version(repo=REPO, force=False, include_commit=True):
     return data
 
 
+def run_update(repo=REPO):
+    """Pull, rebuild the served frontend, then restart the unit.
+
+    The Update button used to answer with the version check, so it reported a
+    download that never happened. This does the only update a host can do:
+    fast-forward the checkout, rebuild dist, restart so new Python loads.
+    """
+    repo = Path(repo)
+    if not (repo / ".git").exists():
+        return {"ok": False, "reason": "not a git checkout"}, 409
+    dirty = git(repo, "status", "--porcelain").stdout.strip()
+    if dirty:
+        return {"ok": False, "reason": "the checkout has local changes"}, 409
+    try:
+        pull = git(repo, "pull", "--ff-only")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "reason": "pull failed: %s" % exc}, 500
+    if pull.returncode != 0:
+        last = (pull.stderr or pull.stdout).strip().splitlines()
+        return {"ok": False, "reason": "pull failed: " +
+                (last[-1] if last else "unknown")}, 500
+    steps = ["pull ok"]
+    npm = shutil.which("npm")
+    if npm and (repo / "node_modules").is_dir():
+        try:
+            build = subprocess.run([npm, "run", "build"], cwd=str(repo),
+                                   capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "reason": "build failed: %s" % exc}, 500
+        if build.returncode != 0:
+            last = (build.stderr or build.stdout).strip().splitlines()
+            return {"ok": False,
+                    "reason": "build failed: " + (last[-1] if last else "")}, 500
+        steps.append("frontend rebuilt")
+    steps.append("restarting")
+    #Answer first, then restart this very process, or the reply never lands.
+    #Only the running service restarts itself; an imported module must not.
+    if __name__ == "__main__":
+        threading.Timer(1.0, _restart_unit).start()
+    return {"ok": True, "restart": True, "version": _read_version(repo),
+            "steps": steps}, 200
+
+
+def _restart_unit():
+    for cmd in (["systemctl", "--user", "restart", "lunkagent-orchestrator"],
+                ["systemctl", "restart", "lunkagent-orchestrator"]):
+        try:
+            if subprocess.run(cmd, capture_output=True, timeout=60).returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+
 def check_update(repo=REPO, force=False):
     """Alias the update popup can call without knowing the internal name."""
     return check_version(repo, force=force)
@@ -3159,9 +3212,12 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
         except (ValueError, TypeError):
             body = {}
+        if path == "/api/v1/update":
+            payload, code = run_update(REPO)
+            return self.send_json(payload, code)
         if path in ("/api/v1/version", "/api/v1/version/check",
                     "/api/v1/app/version", "/api/v1/check-update",
-                    "/api/v1/update", "/api/v1/update/check",
+                    "/api/v1/update/check",
                     "/api/v1/update/status", "/api/v1/update-status"):
             force = bool(body.get("force") or body.get("refresh"))
             return self.send_json(check_version(REPO, force=force))

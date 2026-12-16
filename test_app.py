@@ -336,6 +336,31 @@ def main() -> None:
         assert cdp.js("!!document.querySelector('button[title=\"API usage\"]')"), "no robot"
         print("shell ok: header, menu, robot, two rails")
 
+        #A stored WebUI address (8787) 404s on every call; it is repaired on load
+        webui_host = HOST.replace(":8788", ":8787")
+        assert webui_host != HOST, HOST
+        stale = {"server": webui_host, "cwd": CWD, "limits": {}}
+        cdp.js("localStorage.setItem('lunkagent.config', %s)" % json.dumps(json.dumps(stale)))
+        cdp.call("Page.navigate", url=f"http://127.0.0.1:{app_port}/")
+        cdp.until("document.body && document.body.innerText.length > 0")
+        cdp.until("!!document.querySelector('button[title=\"Switch chat\"],"
+                  " button[title=\"New chat\"]')")
+        cdp.js("document.querySelector('button[title=\"Switch chat\"],"
+               " button[title=\"New chat\"]').click()")
+        listed = cdp.until("(() => { const n = [...document.querySelectorAll('button')]"
+                           ".filter(b => b.title && b.title !== 'Menu'"
+                           " && b.title !== 'API usage').length; return n > 2 ? n : false; })()")
+        print("webui port repair ok: picker lists", listed, "chats")
+
+        #New chat must actually open a fresh session, not silently do nothing
+        cdp.js("[...document.querySelectorAll('button')]"
+               ".find(b=>b.innerText.trim()==='New chat').click()")
+        made = cdp.until("(() => { const v = localStorage.getItem('lunkagent.session');"
+                         " return v && v !== %s ? v : false; })()" % json.dumps(sid))
+
+        assert made and made != sid, (made, sid)
+        print("new chat ok:", made)
+
         #The menu toggles a rail away and back
         cdp.js("document.querySelector('button[title=\"Menu\"]').click()")
         cdp.until("[...document.querySelectorAll('button')].some(b=>b.innerText.trim()==='Coders')")

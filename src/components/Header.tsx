@@ -186,7 +186,7 @@ export default function Header(p: Props) {
           <button
             onClick={() => setPicker((v) => !v)}
             className="mx-auto flex w-full max-w-[440px] min-w-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-[13px] font-semibold text-fg hover:bg-white/10"
-            title={p.title || "Switch chat"}
+            title="Switch chat"
           >
             <span className="truncate">{p.title || "New chat"}</span>
             <span className="text-mute">

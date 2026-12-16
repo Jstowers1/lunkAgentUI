@@ -57,10 +57,10 @@ function dismissedVersion(): string {
   }
 }
 
-/**A dismissal only hides that exact version; a newer release shows again.*/
+/**A dismissal only hides that exact build; anything else shows again.*/
 export function updateIsDismissed(version: string): boolean {
   const seen = dismissedVersion();
-  return !!seen && compareVersions(version, seen) <= 0;
+  return !!seen && seen === String(version || "").trim();
 }
 
 export function dismissUpdate(version: string): void {
