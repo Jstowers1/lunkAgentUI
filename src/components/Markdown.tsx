@@ -1,8 +1,8 @@
 import { useMemo, type ReactNode } from "react";
-import { renderMarkdown } from "./markdown";
+import { renderMarkdown } from "./md";
 import "./markdown.css";
 
-export { escapeHtml, renderInline, renderMarkdown, sanitizeUrl } from "./markdown";
+export { escapeHtml, renderInline, renderMarkdown, sanitizeUrl } from "./md";
 
 type Props = {
   /**Markdown source for the message.*/
