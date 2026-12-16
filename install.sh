@@ -35,8 +35,14 @@ elif command -v gh >/dev/null; then
   TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
   gh run download -R Jstowers1/lunkAgentUI -n LunkAgent-linux -D "$TMP" \
     || { echo "no CI build to download. Install gh and log in, or build on a host with cargo."; exit 1; }
+  DEB="$(find "$TMP" -name '*.deb' | head -1)"
+  #A deb this old predates the fixes the app needs; refuse it loudly.
+  if [ -n "$DEB" ] && [ "$DEB" -ot "$DIR/package.json" ]; then
+    echo "the CI deb is older than this checkout: push, wait for CI, then rerun"
+    exit 1
+  fi
   rm -rf "$OPT/usr"; mkdir -p "$OPT"
-  dpkg -x "$TMP"/deb/*.deb "$OPT"
+  dpkg -x "$DEB" "$OPT"
 else
   echo "Need cargo or gh to get the app binary."
   echo "  Arch:   sudo pacman -S rust cargo gh   then gh auth login"
