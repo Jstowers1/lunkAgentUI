@@ -32,11 +32,14 @@ JOBS_DIR = DB_PATH.parent / "jobs"
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 PLAN_CMD = os.environ.get("ORCH_PLAN_CMD", "agy")
 PLAN_ARGS = shlex.split(
-    os.environ.get("ORCH_PLAN_ARGS", "--mode plan --dangerously-skip-permissions"))
+    os.environ.get("ORCH_PLAN_ARGS",
+                   "--mode plan --dangerously-skip-permissions "
+                   "--model gemini-4-hydrogen-high"))
 WORK_CMD = os.environ.get("ORCH_WORK_CMD", "pi")
 WORK_ARGS = shlex.split(os.environ.get(
     "ORCH_WORK_ARGS",
-    "--provider deeprelay --model deepseek-v4.1-flash --no-session --approve"))
+    "--provider deeprelay --model deepseek-v4.1-flash --no-session --approve "
+    "--thinking high --mode json"))
 MAX_AGENTS = max(1, int(os.environ.get("ORCH_MAX_AGENTS", "4")))
 PLAN_TIMEOUT = float(os.environ.get("ORCH_PLAN_TIMEOUT", "600"))
 WORK_TIMEOUT = float(os.environ.get("ORCH_WORK_TIMEOUT", "1800"))
@@ -112,11 +115,18 @@ def model_label(cmd, args):
 
 
 def with_model(args, model):
-    """A copy of args with the --model value replaced, or args unchanged."""
-    if not model or "--model" not in args:
+    """A copy of args with the --model value replaced, or added when absent.
+
+    agy has no model flag by default, so a planner pick was dropped here and
+    the plan silently ran the harness default.
+    """
+    if not model:
         return list(args)
     out = list(args)
-    out[out.index("--model") + 1] = str(model)
+    if "--model" in out:
+        out[out.index("--model") + 1] = str(model)
+    else:
+        out.extend(["--model", str(model)])
     return out
 
 
@@ -498,6 +508,36 @@ def _models_payload(data):
     return out
 
 
+_PLANNER_AT = 0.0
+_PLANNER_ROWS: list = []
+
+
+def _planner_models():
+    """Model ids the planner harness accepts, from its own `models` command.
+
+    The WebUI catalog uses different ids, so a planner pick from it was
+    rejected by agy and the plan came back empty.
+    """
+    global _PLANNER_AT
+    now = time.monotonic()
+    if _PLANNER_ROWS and now - _PLANNER_AT < 600:
+        return _PLANNER_ROWS
+    try:
+        r = subprocess.run(split_cmd(PLAN_CMD) + ["models"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return _PLANNER_ROWS
+    rows = []
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0].strip():
+            rows.append({"id": parts[0].strip(), "label": parts[1].strip()})
+    if rows:
+        _PLANNER_ROWS[:] = rows
+        _PLANNER_AT = now
+    return _PLANNER_ROWS
+
+
 def _local_models():
     path = _hermes_state_dir() / "models_cache.json"
     try:
@@ -512,7 +552,9 @@ def _models_response():
     if _upstream_ok(status, data, err) and isinstance(data, list):
         data = {"models": data}
     if _upstream_ok(status, data, err) and isinstance(data, dict):
-        return _models_payload(data), 200
+        out = _models_payload(data)
+        out["planner_models"] = _planner_models()
+        return out, 200
     fallback = (not err or status in (0, 404, 405, 501) or status >= 500)
     local = _local_models() if fallback else None
     if local:
@@ -2299,6 +2341,61 @@ _THINK_TYPES = {"thinking", "reasoning", "analysis", "thought", "thoughts",
 _THINK_PREFIX = re.compile(
     r"^\s*(?:\[(thinking|reasoning|analysis|thought)\]|"
     r"(thinking|reasoning|analysis|thought)\s*[:>-])\s*(.*)$", re.I)
+#Harness bookkeeping events. They carry no text a person wants to read.
+_STRUCTURAL = {"session", "agent_start", "agent_end", "agent_settled",
+               "turn_start", "turn_end", "message_start", "message_end",
+               "message_update", "step_update", "step_start", "step_end",
+               "tool_execution_start", "tool_execution_update",
+               "tool_execution_end"}
+_BOUNDARY = {"message_end", "turn_end", "agent_end", "agent_settled"}
+
+
+def _structural(data):
+    """True for a harness event that carries no user facing text."""
+    if not isinstance(data, dict):
+        return False
+    return (str(data.get("type") or "") in _STRUCTURAL
+            or str(data.get("event") or "") in ("init", "result", "error"))
+
+
+def _is_boundary(data):
+    """True where buffered deltas can be flushed as one line."""
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("type") or "") in _BOUNDARY:
+        return True
+    if str(data.get("event") or "") in ("result", "error"):
+        return True
+    step = data.get("step_update")
+    return (isinstance(step, dict)
+            and str(step.get("step_type") or "") != "agent_response")
+
+
+def _stream_event(data):
+    """(kind, text) for one streaming delta, else None.
+
+    pi --mode json sends a JSON line per fragment. Reading the whole line
+    instead walks the repeated `partial` copy and prints the same reasoning
+    many times over, so only the delta is taken.
+    """
+    if not isinstance(data, dict):
+        return None
+    event = data.get("assistantMessageEvent")
+    if isinstance(event, dict):
+        typ = str(event.get("type") or "")
+        if not ("text" in typ or "think" in typ or "reason" in typ):
+            return None
+        text = event.get("delta")
+        if not isinstance(text, str) or not text:
+            return None
+        return ("thinking" if "think" in typ or "reason" in typ else "normal",
+                text)
+    step = data.get("step_update")
+    if isinstance(step, dict):
+        text = step.get("text_delta")
+        if isinstance(text, str) and text:
+            return "normal", text
+    return None
 
 
 def _json_text(value):
@@ -2356,6 +2453,19 @@ class _OutputParser:
     def __init__(self):
         self.block = ""
         self.fenced = False
+        #Deltas arrive in fragments; hold them so one turn is one line.
+        self.buf = {"thinking": [], "normal": []}
+        self.streamed = False
+
+    def flush(self):
+        """Emit buffered deltas, reasoning first."""
+        out = []
+        for kind in ("thinking", "normal"):
+            text = "".join(self.buf[kind]).strip()
+            self.buf[kind] = []
+            if text:
+                out.append((kind, text))
+        return out
 
     def feed(self, raw):
         line = _ANSI.sub("", str(raw)).rstrip("\r")
@@ -2431,10 +2541,27 @@ class _OutputParser:
             except ValueError:
                 data = None
             if data is not None:
+                if _is_boundary(data):
+                    out.extend(self.flush())
+                    return out
+                event = _stream_event(data)
+                if event:
+                    self.streamed = True
+                    kind, text = event
+                    self.buf[kind].append(text)
+                    return out
+                if _structural(data):
+                    return out
                 thought, normal = _json_parts(data)
                 if thought or normal:
                     out.extend(("thinking", t) for t in thought if str(t).strip())
                     out.extend(("normal", t) for t in normal if str(t).strip())
+                    return out
+                #A harness event with no text is noise; a bare JSON plan is
+                #real output and must reach the transcript.
+                if isinstance(data, dict) and ({"type", "event", "step_update",
+                                                "assistantMessageEvent"}
+                                               & set(data)):
                     return out
         if line.strip():
             out.append(("normal", line))
@@ -2442,7 +2569,11 @@ class _OutputParser:
 
 
 def _emit_output(orch, base_kind, agent, parts):
-    """Emit normal output under the existing kind, reasoning under both aliases."""
+    """Emit normal output under the existing kind, reasoning under both aliases.
+
+    Returns the normal text chunks so a JSON stream can report clean output.
+    """
+    normal = []
     for kind, text in parts:
         if not str(text).strip():
             continue
@@ -2451,7 +2582,9 @@ def _emit_output(orch, base_kind, agent, parts):
             #Keep the older reasoning vocabulary too; clients may ask for either.
             orch.emit("reasoning", text, agent)
         else:
+            normal.append(text)
             orch.emit(base_kind, text, agent)
+    return normal
 
 
 def run_stream(orch, argv, cwd, kind, agent, timeout):
@@ -2468,6 +2601,7 @@ def run_stream(orch, argv, cwd, kind, agent, timeout):
     timer = threading.Timer(timeout, kill_proc, args=(proc,))
     timer.start()
     lines = []
+    answer = []
     parser = _OutputParser()
     try:
         while True:
@@ -2477,13 +2611,15 @@ def run_stream(orch, argv, cwd, kind, agent, timeout):
             line = line.rstrip("\n")
             lines.append(line)
             if line.strip() or parser.block:
-                _emit_output(orch, kind, agent, parser.feed(line))
+                answer.extend(_emit_output(orch, kind, agent, parser.feed(line)))
     finally:
         timer.cancel()
+        answer.extend(_emit_output(orch, kind, agent, parser.flush()))
         proc.wait()
         with orch.lock:
             orch.procs.pop(agent, None)
-    return "\n".join(lines), proc.returncode
+    text = "\n".join(answer) if parser.streamed and answer else "\n".join(lines)
+    return text, proc.returncode
 
 def prepare_worktree(repo, path, branch):
     """Drop an old worktree and branch, then add a clean one."""

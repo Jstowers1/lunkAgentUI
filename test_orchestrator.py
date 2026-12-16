@@ -22,6 +22,60 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+
+def check_parser():
+    """A streamed harness run becomes one thinking line and one answer line.
+
+    pi --mode json sends one line per fragment. Reading the whole line walks
+    the repeated `partial` copy and repeats the reasoning, so this pins the
+    delta path and the tool-call leak that came with it.
+    """
+    sys.path.insert(0, str(HERE))
+    import orchestrator as o
+
+    class Orch:
+        def __init__(self):
+            self.events = []
+
+        def emit(self, kind, text, agent=0):
+            self.events.append((kind, agent, text))
+
+    lines = [
+        json.dumps({"type": "agent_start"}),
+        json.dumps({"type": "message_start", "message": {"role": "assistant"}}),
+        json.dumps({"type": "message_update", "assistantMessageEvent": {
+            "type": "thinking_delta", "delta": "Look at ",
+            "partial": {"content": [{"type": "thinking", "thinking": "Look at "}]}}}),
+        json.dumps({"type": "message_update", "assistantMessageEvent": {
+            "type": "thinking_delta", "delta": "the file.",
+            "partial": {"content": [{"type": "thinking",
+                                     "thinking": "Look at the file."}]}}}),
+        json.dumps({"type": "message_update", "assistantMessageEvent": {
+            "type": "toolcall_delta", "delta": "{\"path\": \"a.py\"}"}}),
+        json.dumps({"type": "message_end", "message": {"role": "assistant"}}),
+        json.dumps({"type": "message_update", "assistantMessageEvent": {
+            "type": "text_delta", "delta": "DONE"}}),
+        json.dumps({"type": "message_end", "message": {"role": "assistant"}}),
+    ]
+    orch = Orch()
+    parser = o._OutputParser()
+    clean = []
+    for line in lines:
+        clean.extend(o._emit_output(orch, "agent", 0, parser.feed(line)))
+    clean.extend(o._emit_output(orch, "agent", 0, parser.flush()))
+
+    thinking = [t for k, _, t in orch.events if k == "thinking"]
+    normal = [t for k, _, t in orch.events if k == "agent"]
+    assert thinking == ["Look at the file."], thinking
+    assert normal == ["DONE"], normal
+    assert clean == ["DONE"], clean
+    assert not any(t.strip().startswith("{") for _, _, t in orch.events), "json leaked"
+    #An agy usage-only event must not print as raw json either.
+    usage = json.dumps({"event": "step_update", "step_update": {
+        "step_type": "agent_response", "usage": {"input_tokens": 10}}})
+    assert parser.feed(usage) == [], "usage event printed"
+    print("parser ok: one line per turn, no raw json")
 sys.path.insert(0, str(HERE))
 
 STATE = ("phase", "job", "plan", "agents", "last_event_id")
@@ -321,6 +375,7 @@ def tail_case():
 
 
 def run():
+    check_parser()
     duplicate_case()
     repair_case()
     steer_case()

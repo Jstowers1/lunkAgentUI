@@ -78,6 +78,8 @@ export default function Models({
   }, [server, reloadKey]);
 
   const choices = useMemo(() => choicesFor(catalog), [catalog]);
+  /*The planner is a different harness with its own model ids.*/
+  const planners = catalog?.planner_models || [];
   const shown = useMemo(() => {
     const needle = filter.trim().toLowerCase();
     if (!needle) return choices;
@@ -188,9 +190,9 @@ export default function Models({
               className="mt-1 w-full rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5 text-[12px] text-fg outline-none focus:border-accent"
             >
               <option value="">Service default</option>
-              {choices.map((c, i) => (
-                <option key={`planner-${c.group.provider_id || c.group.provider}-${c.option.id}-${i}`} value={c.option.id}>
-                  {groupName(c.group)} · {c.option.label || c.option.id}
+              {(planners.length ? planners : choices.map((c) => c.option)).map((m) => (
+                <option key={`planner-${m.id}`} value={m.id}>
+                  {m.label || m.id}
                 </option>
               ))}
             </select>

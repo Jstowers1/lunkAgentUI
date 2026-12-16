@@ -69,6 +69,8 @@ export type ModelCatalog = {
   active_provider?: string;
   default_model?: string;
   groups?: ModelGroup[];
+  /** Ids the planner harness accepts; they are not WebUI catalog ids.*/
+  planner_models?: ModelOption[];
   aliases?: Record<string, string>;
   configured_model_badges?: Record<string, unknown>;
 };

@@ -87,7 +87,9 @@ export default function Header(p: Props) {
   const [usageOpen, setUsageOpen] = useState(false);
   const [picker, setPicker] = useState(false);
   //EH and DR are the two keys the app is set up for, so both always show
-  const rows = [...(p.usage?.providers || [])];
+  const rows = (p.usage?.providers || []).filter(
+    (r) => /electronhub|deep/i.test(r.provider) || (p.limits[shortName(r.provider)] || 0) > 0,
+  );
   if (!rows.some((r) => /deep/i.test(r.provider))) {
     rows.push({ provider: "deeprelay", input: 0, output: 0, chats: 0 });
   }
@@ -171,22 +173,10 @@ export default function Header(p: Props) {
                       </div>
                       {cap > 0 ? (
                         <Bar used={used} cap={cap} />
-                      ) : (
-                        <p className="text-[11px] text-mute/70">
-                          no cap set, add one in Settings
-                        </p>
-                      )}
-                      <p className="mt-0.5 text-[10px] text-mute/60">
-                        {r.chats
-                          ? `${compact(r.input)} in / ${compact(r.output)} out, ${r.chats} chats`
-                          : "no usage recorded"}
-                      </p>
+                      ) : null}
                     </div>
                   );
                 })}
-                <p className="mt-3 text-[10px] text-mute/60">
-                  Tokens are counted from your Hermes sessions.
-                </p>
               </div>
             </>
           )}
