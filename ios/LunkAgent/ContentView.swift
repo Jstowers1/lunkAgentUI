@@ -169,7 +169,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section("Server") {
-                    TextField("http://hostname:8787", text: $model.address)
+                    TextField("http://hostname:8788", text: $model.address)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()

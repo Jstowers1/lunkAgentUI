@@ -35,12 +35,19 @@ final class LunkAgentTests: XCTestCase {
     }
 
     func testNormalizeURLAddsSchemeAndDropsTrailingSlash() {
-        XCTAssertEqual(LunkAgentJS.normalizeURL("lunkserver:8787")?.absoluteString,
-                       "http://lunkserver:8787")
+        XCTAssertEqual(LunkAgentJS.normalizeURL("lunkserver:8788")?.absoluteString,
+                       "http://lunkserver:8788")
         XCTAssertEqual(LunkAgentJS.normalizeURL("  http://hermes.example:8787/ ")?.absoluteString,
-                       "http://hermes.example:8787")
+                       "http://hermes.example:8788")
         XCTAssertEqual(LunkAgentJS.normalizeURL("https://hermes.example.com")?.absoluteString,
                        "https://hermes.example.com")
+    }
+
+    /// 8787 is the Hermes WebUI and 404s every app path; it becomes 8788.
+    func testNormalizeURLRepairsTheWebUIPort() {
+        XCTAssertEqual(LunkAgentJS.normalizeURL("lunkserver:8787")?.absoluteString,
+                       "http://lunkserver:8788")
+        XCTAssertEqual(LunkAgentJS.normalizeURL("http://100.64.0.5:8788")?.port, 8788)
     }
 
     func testNormalizeURLRejectsBadInput() {

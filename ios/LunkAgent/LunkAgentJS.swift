@@ -217,6 +217,12 @@ enum LunkAgentJS {
               url.host != nil else {
             return nil
         }
+        //Port 8787 is the Hermes WebUI, which answers 404 to every path this
+        //app calls. Move it to the LunkAgent service, as the desktop does.
+        if url.port == 8787, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            parts.port = 8788
+            if let fixed = parts.url { return fixed }
+        }
         return url
     }
 }

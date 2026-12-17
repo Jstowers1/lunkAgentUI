@@ -60,6 +60,32 @@ jobs:
             -scheme LunkAgent \
             -destination "id=${{ steps.sim.outputs.sim_id }}"
 
+      #Nothing proved the app starts. Build for the simulator, install it,
+      #launch it, and fail when it dies or leaves a crash report behind.
+      - name: Smoke test that the app launches
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "${{ steps.sim.outputs.sim_id }}" 2>/dev/null || true
+          xcrun simctl bootstatus "${{ steps.sim.outputs.sim_id }}" -b
+          xcodebuild \
+            -project ios/LunkAgent.xcodeproj \
+            -scheme LunkAgent \
+            -sdk iphonesimulator \
+            -configuration Debug \
+            -derivedDataPath build/dd \
+            build
+          APP=$(ls -d build/dd/Build/Products/Debug-iphonesimulator/LunkAgent.app)
+          xcrun simctl uninstall "${{ steps.sim.outputs.sim_id }}" dev.lunkman.lunkagent 2>/dev/null || true
+          xcrun simctl install "${{ steps.sim.outputs.sim_id }}" "$APP"
+          BEFORE=$(ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -c LunkAgent || true)
+          xcrun simctl launch "${{ steps.sim.outputs.sim_id }}" dev.lunkman.lunkagent
+          sleep 8
+          xcrun simctl spawn "${{ steps.sim.outputs.sim_id }}" launchctl list | grep -q dev.lunkman.lunkagent \
+            || { echo "::error::the app is not running after launch"; exit 1; }
+          AFTER=$(ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -c LunkAgent || true)
+          test "$AFTER" = "$BEFORE" || { echo "::error::the app left a crash report"; ls ~/Library/Logs/DiagnosticReports | grep LunkAgent; exit 1; }
+          echo "launch ok, no crash report"
+
       - name: Stamp version and build number
         run: |
           set -euo pipefail
