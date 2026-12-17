@@ -13,6 +13,9 @@ final class LunkAgentTests: XCTestCase {
         XCTAssertTrue(js.contains("sendBrowserNotification"))
         XCTAssertTrue(js.contains("--keyboard-bottom-inset"))
         XCTAssertTrue(js.contains("focusin"))
+        // The page must not ask for an address the app already has.
+        XCTAssertTrue(js.contains("lunkagent.config"))
+        XCTAssertTrue(js.contains("location.origin"))
     }
 
     func testTogglePanelUsesThePageToggle() {

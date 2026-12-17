@@ -47,10 +47,17 @@ final class WebModel: NSObject, ObservableObject {
         controller.add(self, name: "lunkNotify")
 
         let defaults = UserDefaults.standard
-        servers = defaults.stringArray(forKey: Self.serversKey) ?? []
+        servers = (defaults.stringArray(forKey: Self.serversKey) ?? [])
+            .compactMap { LunkAgentJS.normalizeURL($0)?.absoluteString }
         let last = defaults.string(forKey: Self.lastKey)
         address = last ?? ""
-        currentURL = last.flatMap(URL.init(string:))
+        //Normalize the stored address too, or a saved 8787 keeps loading the
+        //WebUI on every launch, whatever the setup screen would repair.
+        currentURL = last.flatMap(LunkAgentJS.normalizeURL)
+        if let fixed = currentURL?.absoluteString, fixed != last {
+            address = fixed
+            UserDefaults.standard.set(fixed, forKey: Self.lastKey)
+        }
 
         let refresh = UIRefreshControl()
         refresh.tintColor = .lightGray

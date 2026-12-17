@@ -126,6 +126,22 @@ enum LunkAgentJS {
       patchScrollSnapshot();
       setTimeout(patchScrollSnapshot, 2000);
 
+      //Hand the page the address it already loaded from, so the app does not
+      //ask for it a second time on top of the native setup screen.
+      try {
+        if (!window.__lunkStored && location.protocol.indexOf('http') === 0) {
+          window.__lunkStored = true;
+          var cfgKey = 'lunkagent.config';
+          if (!localStorage.getItem(cfgKey)) {
+            localStorage.setItem(cfgKey, JSON.stringify({
+              server: location.origin,
+              cwd: '',
+              limits: {}
+            }));
+          }
+        }
+      } catch (e) {}
+
       // Notification bridge: the WebUI calls sendBrowserNotification, native
       // posts a local notification so iOS plays the sound and shows a banner.
       function wrapNotify() {
